@@ -1,0 +1,8 @@
+---
+- name: Reconcile the Rosenpass service and UFW rule without restarting WireGuard
+  hosts: servers
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Apply the Rosenpass lifecycle to an existing deployment
+      ansible.builtin.import_tasks: tasks/reconcile_rosenpass.yml

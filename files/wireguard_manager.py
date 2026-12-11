@@ -235,14 +235,43 @@ class WireGuardManager:
             raise OperationError("Cannot determine the Rosenpass service PID")
         rosenpass.wait_ready(self.run, port, int(pid))
 
+    def reconcile_service(self):
+        """Upgrade a running installation without changing WireGuard or its peers."""
+        with self.locked():
+            peers = self.validate_registry(self.server_config())
+            if any(p.mode == "rosenpass" for p in peers) and "wg0" not in self.run(["wg", "show", "interfaces"]).split():
+                raise OperationError("Start wg0 before activating Rosenpass")
+            return {"changed": self.reconcile_rosenpass(peers, revoking=True)}
+
     def reconcile_rosenpass(self, peers, *, activate=True, revoking=False, reloading=False):
-        if not (self.rp / "server.toml").exists() and not any(p.mode == "rosenpass" for p in peers):
-            return
+        required = any(p.mode == "rosenpass" for p in peers)
+        if not required and not (self.rp / "port").exists():
+            return False
         rosenpass.check_service(self.run)
         port = int(read_config(self.rp / "port"))
+        interface = sections(self.server_config())[0]["values"]
+        if not 1 <= port <= 65535 or port in (53, 1053, 18080) or str(port) in interface.get("listenport", []):
+            raise OperationError("Rosenpass requires a dedicated UDP port")
         content = rosenpass.server_config(self.rp, peers, port)
         path = self.rp / "server.toml"
         stamp = self.rp / ".loaded"
+        state = rosenpass.service_state(self.run)
+        enabled = state.get("UnitFileState") == "enabled"
+        active = state.get("ActiveState") == "active"
+        if not required:
+            # Retain the identity and port for re-enrollment. No daemon or
+            # binary is needed to retire the last peer, even with wg0 down.
+            stamp.unlink(missing_ok=True)
+            changed = state.get("ActiveState") != "inactive" or state.get("UnitFileState") != "disabled"
+            try:
+                if changed:
+                    self.run(["systemctl", "disable", "--now", rosenpass.UNIT])
+            finally:
+                try:
+                    changed = rosenpass.firewall(self.run, port, enabled=False) or changed
+                finally:
+                    changed = atomic_write(path, content) or changed
+            return changed
         digest = hashlib.sha256(content.encode()).hexdigest()
         previous = read_config(path)
         with tempfile.TemporaryDirectory(dir=self.rp) as directory:
@@ -252,7 +281,7 @@ class WireGuardManager:
         changed = atomic_write(path, content)
         if not activate:
             stamp.unlink(missing_ok=True)
-            return
+            return changed
         try:
             restart = changed or read_config(stamp) != digest
             if restart:
@@ -263,21 +292,31 @@ class WireGuardManager:
                 # ExecStartPost verifies the new listener before it goes active.
                 if restart:
                     self.run(["systemctl", "stop", rosenpass.UNIT])
-                self.run(["systemctl", "--no-block", "start", rosenpass.UNIT])
+                if not enabled:
+                    self.run(["systemctl", "enable", rosenpass.UNIT])
+                if restart or not active:
+                    self.run(["systemctl", "--no-block", "start", rosenpass.UNIT])
             else:
                 if restart:
                     self.run(["systemctl", "restart", rosenpass.UNIT])
-                self.run(["systemctl", "enable", "--now", rosenpass.UNIT])
+                if not enabled or not active:
+                    self.run(["systemctl", "enable", "--now", rosenpass.UNIT])
                 self.check_rosenpass_listener(port)
+            firewall_changed = rosenpass.firewall(self.run, port, enabled=True)
             atomic_write(stamp, digest)
+            return restart or not enabled or not active or firewall_changed
         except (OperationError, OSError):
             stamp.unlink(missing_ok=True)
             # Never put a revoked identity back into the daemon's peer list.
             if changed and not revoking:
                 try:
-                    if previous is None:
-                        path.unlink(missing_ok=True)
+                    if previous is None or "[[peers]]" not in previous:
+                        if previous is None:
+                            path.unlink(missing_ok=True)
+                        else:
+                            atomic_write(path, previous)
                         self.run(["systemctl", "disable", "--now", rosenpass.UNIT])
+                        rosenpass.firewall(self.run, port, enabled=False)
                     else:
                         atomic_write(path, previous)
                         self.run(["systemctl", "restart", rosenpass.UNIT])
@@ -679,6 +718,7 @@ def main():
     commands.add_parser("initialize-key")
     commands.add_parser("validate")
     commands.add_parser("reload")
+    commands.add_parser("reconcile-rosenpass")
     commands.add_parser("check-rosenpass-unit")
     commands.add_parser("wait-rosenpass").add_argument("pid", type=int)
     audit = commands.add_parser("audit")
@@ -703,6 +743,8 @@ def main():
         elif args.operation == "reload":
             manager.reload()
             result = {"changed": False}
+        elif args.operation == "reconcile-rosenpass":
+            result = manager.reconcile_service()
         elif args.operation == "check-rosenpass-unit":
             rosenpass.check_service(manager.run, allow_missing=True)
             result = {"changed": False}
@@ -710,8 +752,8 @@ def main():
             rosenpass.wait_ready(manager.run, int(read_config(manager.rp / "port")), args.pid)
             result = {"changed": False}
         elif args.operation == "validate":
-            manager.validate_registry(read_config(manager.config_path) or "")
-            result = {"changed": False}
+            peers = manager.validate_registry(read_config(manager.config_path) or "")
+            result = {"changed": False, "rosenpass_required": any(p.mode == "rosenpass" for p in peers)}
         elif args.operation == "qr":
             result = manager.qr(args.name)
         elif args.operation == "audit":

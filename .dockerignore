@@ -47,4 +47,5 @@ tests/**
 !wireguard_server_status.yml
 !wireguard_dnsfilter.yml
 !wireguard_disable_insecure_clients.yml
+!wireguard_rosenpass.yml
 !files/wg0-reload.conf

@@ -42,6 +42,9 @@ class FakeSystem:
         self.generated_keys = 0
         self.delay_ip = 0
         self.interface_missing = False
+        self.rosenpass_enabled = False
+        self.rosenpass_active = False
+        self.ufw_rules = set()
 
     def __call__(self, argv, stdin=None):
         self.calls.append(argv)
@@ -65,9 +68,27 @@ class FakeSystem:
             return ""
         if argv == ["systemctl", "show", "--property=MainPID", "--value", "rosenpass.service"]:
             return "4321\n"
+        if argv == ["systemctl", "show", "--property=ActiveState,UnitFileState", "rosenpass.service"]:
+            return (f"ActiveState={'active' if self.rosenpass_active else 'inactive'}\n"
+                    f"UnitFileState={'enabled' if self.rosenpass_enabled else 'disabled'}\n")
+        if argv[0] == "systemctl" and argv[-1] == "rosenpass.service":
+            if "enable" in argv or "disable" in argv:
+                self.rosenpass_enabled = "enable" in argv
+            if "--now" in argv or "start" in argv or "stop" in argv or "restart" in argv:
+                self.rosenpass_active = "stop" not in argv and "disable" not in argv
+            return ""
+        if argv == ["ufw", "show", "added"]:
+            return "\n".join(sorted(self.ufw_rules))
+        if argv[:2] == ["ufw", "allow"]:
+            self.ufw_rules.add(f"ufw allow {argv[2]} comment '{argv[4]}'")
+            return ""
+        if argv[:3] == ["ufw", "delete", "allow"]:
+            self.ufw_rules.discard(f"ufw allow {argv[3]} comment 'Rosenpass'")
+            self.ufw_rules.discard(f"ufw allow {argv[3]}")
+            return ""
         if argv[0] == "ss":
             return 'UNCONN 0 0 *:9999 *:* users:(("rosenpass",pid=4321,fd=3))'
-        if argv[:2] == ["rosenpass", "validate"] or argv[-1] == "rosenpass.service":
+        if argv[:2] == ["rosenpass", "validate"]:
             return ""
         if argv == ["wg", "genkey"]:
             self.generated_keys += 1
@@ -683,6 +704,44 @@ class ProtectionTests(ManagerFixture):
         self.assertIn("ip -6 rule add to 2001:db8::1/128 ipproto udp dport 9999 table main", hooks)
 
     @patch("wireguard_rosenpass.check_service")
+    @patch("wireguard_rosenpass.shutil.which", return_value="/usr/sbin/ufw")
+    def test_first_and_last_peer_control_unit_and_firewall(self, _ufw, _ownership):
+        template = self.client_template()
+        template.write_text(template.read_text().replace("vpn.example.com", "192.0.2.1"))
+        untouched = {"ufw allow 22/tcp", "ufw allow 51821/udp", "ufw allow 9999/udp comment 'Other'"}
+        self.system.ufw_rules.update(untouched)
+        rule = "ufw allow 10001/udp comment 'Rosenpass'"
+        self.assertFalse(self.manager.reconcile_service()["changed"])
+        self.manager.add("laptop", template, "rosenpass", rosenpass_port=10001)
+        identity = (self.manager.rp / "server/secret").read_bytes()
+        self.assertEqual(self.system.ufw_rules, untouched | {rule})
+        self.assertTrue(self.system.rosenpass_enabled and self.system.rosenpass_active)
+        self.manager.add("router", template, "rosenpass", rosenpass_port=10001)
+        self.manager.remove("laptop")
+        self.assertTrue(self.system.rosenpass_active)
+        self.assertIn(rule, self.system.ufw_rules)
+        self.manager.remove("router")
+        self.assertFalse(self.system.rosenpass_enabled or self.system.rosenpass_active)
+        self.assertEqual(self.system.ufw_rules, untouched)
+        self.assertFalse((self.manager.rp / ".loaded").exists())
+        self.system.calls.clear()
+        self.manager.add("phone", template, "psk")
+        self.manager.reload()
+        self.assertFalse(self.manager.reconcile_service()["changed"])
+        self.assertFalse(any(c[0] == "systemctl" and c[1] != "show" for c in self.system.calls))
+        self.assertEqual(self.system.ufw_rules, untouched)
+        self.assertEqual(self.manager.live_psks()[self.client_key], public_key("alice-psk"))
+        self.system.rosenpass_active = self.system.rosenpass_enabled = True
+        self.system.ufw_rules.add("ufw allow 10001/udp")
+        self.assertTrue(self.manager.reconcile_service()["changed"])
+        self.assertFalse(self.system.rosenpass_active or self.system.rosenpass_enabled)
+        self.assertEqual(self.system.ufw_rules, untouched)
+        self.manager.add("laptop", template, "rosenpass", rosenpass_port=10001)
+        self.assertEqual((self.manager.rp / "server/secret").read_bytes(), identity)
+        self.assertTrue(self.system.rosenpass_enabled and self.system.rosenpass_active)
+        self.assertIn(rule, self.system.ufw_rules)
+
+    @patch("wireguard_rosenpass.check_service")
     def test_reload_prunes_removed_rosenpass_peers_and_preserves_negotiated_keys(self, _check_service):
         template = self.client_template()
         template.write_text(template.read_text().replace("vpn.example.com", "192.0.2.1"))
@@ -707,6 +766,7 @@ class ProtectionTests(ManagerFixture):
         atomic_write(self.manager.config_path, original)
         self.manager.reload()
         self.assertIn("peers = []", toml.read_text())
+        self.assertFalse(self.system.rosenpass_enabled or self.system.rosenpass_active)
         self.assertEqual(self.system.live, {self.client_key})
         self.assertTrue(self.system.ssh_connected)
 
@@ -718,20 +778,21 @@ class ProtectionTests(ManagerFixture):
         self.manager.add("laptop", template, "rosenpass")
         atomic_write(self.manager.config_path, original)
 
-        def fail_start(argv, stdin=None):
-            if argv == ["systemctl", "--no-block", "start", "rosenpass.service"]:
-                raise OperationError("Start failed")
+        def fail_disable(argv, stdin=None):
+            if argv == ["systemctl", "disable", "--now", "rosenpass.service"]:
+                raise OperationError("Disable failed")
             return self.system(argv, stdin)
 
-        self.manager.run = fail_start
-        with self.assertRaisesRegex(OperationError, "Start failed"):
+        self.manager.run = fail_disable
+        with self.assertRaisesRegex(OperationError, "Disable failed"):
             self.manager.reload()
         self.assertEqual(self.system.live, {self.client_key})
         self.assertIn("peers = []", (self.manager.rp / "server.toml").read_text())
         self.assertFalse((self.manager.rp / ".loaded").exists())
         self.manager.run = self.system
         self.manager.reload()
-        self.assertTrue((self.manager.rp / ".loaded").exists())
+        self.assertFalse((self.manager.rp / ".loaded").exists())
+        self.assertFalse(self.system.rosenpass_active or self.system.rosenpass_enabled)
 
     @patch("wireguard_rosenpass.check_service")
     def test_dynamic_startup_keys_and_preservation_of_negotiated_psks(self, _check_service):

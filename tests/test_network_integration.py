@@ -111,8 +111,26 @@ def check_rosenpass_service(bindir):
         # Simulate removal of the final dynamic peer from wg0.conf. Exercise
         # the real ordering between wg-quick's ExecReload and its dependent.
         pid = ["systemctl", "show", "-p", "MainPID", "--value", "rosenpass.service"]
-        before = run_command(pid)
+        assert int(run_command(pid)) > 0
         atomic_write(root / "server.toml", "[[peers]]\n")
+        run_command(["ufw", "allow", "9999/udp", "comment", "Rosenpass"])
+        run_command(["systemctl", "reload", "wg-quick@wg0"])
+        assert int(run_command(pid)) == 0
+        assert "peers = []" in (root / "server.toml").read_text()
+        assert "ufw allow 9999/udp" not in run_command(["ufw", "show", "added"])
+        assert not WireGuardManager().reconcile_service()["changed"]
+        # Restore a managed dynamic peer. The systemd start must be queued
+        # behind ExecReload, with the unit also enabled for a subsequent boot.
+        config = root.parent / "wg0.conf"
+        original = config.read_text()
+        for relative in ("server/public", "server/secret", "clients/bob/public"):
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(path, "test key")
+        key, psk = (run_command(["wg", "genpsk"]).strip() for _ in range(2))
+        atomic_write(config, original + "# BEGIN ANSIBLE MANAGED BLOCK FOR bob\n"
+                     f"[Peer]\n# pqc_mode: rosenpass\nPublicKey = {key}\nPresharedKey = {psk}\n"
+                     "AllowedIPs = 10.99.0.4/32\n# END ANSIBLE MANAGED BLOCK FOR bob\n")
         run_command(["systemctl", "reload", "wg-quick@wg0"])
         for _ in range(100):
             state = run_command(["systemctl", "show", "-p", "ActiveState", "--value", "rosenpass.service"])
@@ -122,12 +140,17 @@ def check_rosenpass_service(bindir):
         assert state.strip() == "active"
         WireGuardManager().check_rosenpass_listener(9999)
         after = run_command(pid)
-        assert after != before and int(after) > 0
-        assert "peers = []" in (root / "server.toml").read_text()
+        assert int(after) > 0
+        assert key in (root / "server.toml").read_text()
+        assert run_command(["systemctl", "is-enabled", "rosenpass.service"]).strip() == "enabled"
+        assert "ufw allow 9999/udp" in run_command(["ufw", "show", "added"])
         run_command(["systemctl", "reload", "wg-quick@wg0"])
         assert run_command(pid) == after
-        print("PASS: wg-quick reload prunes stale Rosenpass membership and skips redundant restarts")
-        run_command(["systemctl", "stop", "rosenpass.service"])
+        atomic_write(config, original)
+        run_command(["systemctl", "reload", "wg-quick@wg0"])
+        assert int(run_command(pid)) == 0
+        assert "ufw allow 9999/udp" not in run_command(["ufw", "show", "added"])
+        print("PASS: wg-quick reload controls Rosenpass membership, service and UFW without redundant restarts")
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy:
             busy.bind(("0.0.0.0", 9999))
             try:
@@ -148,7 +171,7 @@ def check_reload_service():
     with tempfile.TemporaryDirectory() as temp:
         fixture = Path(temp)
         for tool, command in {
-            "wg": 'case "$1" in show) echo wg0;; syncconf) cat > "$WG_TEST_INPUT";; *) exit 1;; esac',
+            "wg": 'case "$1 $2" in "show interfaces") echo wg0;; "show wg0") :;; "syncconf wg0"|"addconf wg0") cat > "$WG_TEST_INPUT";; *) exit 1;; esac',
             "wg-quick": 'test "$1" = strip && cat "$2"',
         }.items():
             executable = fixture / tool
@@ -157,7 +180,7 @@ def check_reload_service():
         atomic_write(config, "[Interface]\nListenPort = 51820\n")
         override = dropin / "fixture.conf"
         override.write_text(f"[Service]\nExecStart=\nExecStart=/bin/true\nExecStop=\nExecStop=/bin/true\n"
-                            f"Environment=PATH={fixture}:/usr/bin:/bin WG_TEST_INPUT={fixture}/applied\n")
+                            f"Environment=PATH={fixture}:/usr/bin:/bin:/usr/sbin WG_TEST_INPUT={fixture}/applied\n")
         managed = dropin / "50-wireguard-manager.conf"
         managed.write_bytes((ROOT / "files/wg0-reload.conf").read_bytes())
         try:
@@ -332,11 +355,16 @@ sys.exit(result.returncode)
         run_command(["systemctl", "reload", "wg-quick@wg0"])
         assert manager.live_psks()[public] == negotiated
         assert public in (root / "server.toml").read_text()
+        assert "ufw allow 9999/udp" in run_command(["ufw", "show", "added"])
         assert not manager.audit(True)["static_psk_mismatches"]
         atomic_write(config, static_config)
         assert manager.audit(True)["static_psk_mismatches"] == [public]
         run_command(["systemctl", "reload", "wg-quick@wg0"])
         assert "peers = []" in (root / "server.toml").read_text()
+        assert "ufw allow 9999/udp" not in run_command(["ufw", "show", "added"])
+        state = run_command(["systemctl", "show", "-p", "ActiveState,UnitFileState", "rosenpass.service"])
+        assert "ActiveState=inactive" in state and "UnitFileState=disabled" in state, state
+        assert not manager.reconcile_service()["changed"]
         assert not manager.audit(True)["static_psk_mismatches"]
     print("PASS: reload preserves a negotiated kernel PSK and reconciles static key drift")
 
@@ -455,6 +483,7 @@ assert not any(module.match_whitelist_string(pattern, origin) for pattern in pat
                                     text=True, capture_output=True, timeout=90)
             assert result.returncode == 0, result.stdout + result.stderr
         rules = WireGuardManager(config.parent).firewall.owned_rules()
+        assert "ufw allow 9999/udp" not in run_command(["ufw", "show", "added"])
         masquerades = [line for line in rules["nat"] if "-j MASQUERADE" in line]
         assert len(masquerades) == 1 and "-s 10.77.0.0/24 " in masquerades[0], masquerades
         assert len(rules["filter"]) == 2 and all("10.77.0.0/24" in line for line in rules["filter"])

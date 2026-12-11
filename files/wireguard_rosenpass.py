@@ -5,6 +5,7 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+import shutil
 import socket
 import tempfile
 import time
@@ -17,6 +18,32 @@ UNIT = "rosenpass.service"
 MANAGED_UNIT = "# Managed by the WireGuard project"
 # Exact bytes of the project's original unit, before the ownership marker.
 LEGACY_UNIT_SHA256 = "87c4a74a3768680004cb1021a61197131550ee757f5796e9648de6b94c0c30dd"
+
+
+def firewall(run, port, *, enabled):
+    """Manage the dedicated UDP allow without enabling UFW or reloading other policy."""
+    if not shutil.which("ufw"):
+        return False
+    destination = f"{port}/udp"
+    rule = f"ufw allow {destination}"
+    # Older project firewall playbooks added this exact rule without a comment.
+    # Leave source-restricted rules and other administrators' comments alone.
+    rules = run(["ufw", "show", "added"]).splitlines()
+    present = any(line in (rule, rule + " comment 'Rosenpass'") for line in rules)
+    if present == enabled:
+        return False
+    if enabled:
+        if any(line.startswith(rule + " comment ") for line in rules):
+            raise OperationError("The Rosenpass UDP allow belongs to another service")
+        run(["ufw", "allow", destination, "comment", "Rosenpass"])
+    else:
+        run(["ufw", "delete", "allow", destination])
+    return True
+
+
+def service_state(run):
+    state = run(["systemctl", "show", "--property=ActiveState,UnitFileState", UNIT])
+    return dict(line.split("=", 1) for line in state.splitlines() if "=" in line)
 
 
 def check_service(run, *, allow_missing=False, path=Path("/etc/systemd/system/rosenpass.service")):

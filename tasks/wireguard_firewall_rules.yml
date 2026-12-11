@@ -25,7 +25,6 @@
   loop:
     - {port: "{{ ssh_port }}", proto: tcp}
     - {port: "{{ wireguard_port }}", proto: udp}
-    - {port: "{{ rosenpass_port | default(9999) }}", proto: udp}
 
 - name: Allow VPN and loopback access to local services
   community.general.ufw:
@@ -78,6 +77,9 @@
 - name: Reconcile running firewall with the protected on-disk rules
   community.general.ufw:
     state: reloaded
+
+- name: Manage the dedicated Rosenpass rule from the deployed peer registry
+  ansible.builtin.import_tasks: reconcile_rosenpass.yml
 
 - name: Check for an existing managed WireGuard firewall hook
   ansible.builtin.stat:

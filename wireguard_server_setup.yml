@@ -60,15 +60,9 @@
         group: root
         mode: '0700'
 
-    - name: Check for an existing Rosenpass deployment
-      ansible.builtin.stat:
-        path: /etc/wireguard/rosenpass/server.toml
-        get_checksum: false
-      register: rosenpass_installed
-
-    - name: Maintain the pinned release for existing Rosenpass deployments
+    - name: Maintain the pinned release when Rosenpass peers are enrolled
       ansible.builtin.include_tasks: tasks/install_rosenpass.yml
-      when: rosenpass_installed.stat.exists
+      when: (wireguard_policy.stdout | from_json).rosenpass_required
 
     - name: Permit the confined firewall hook before deploying DNS or VPN changes
       ansible.builtin.import_tasks: tasks/configure_wireguard_apparmor.yml

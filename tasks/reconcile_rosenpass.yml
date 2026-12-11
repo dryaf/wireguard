@@ -1,0 +1,19 @@
+---
+- name: Check for a managed Rosenpass deployment
+  ansible.builtin.stat:
+    path: /etc/wireguard/rosenpass/port
+    get_checksum: false
+  register: rosenpass_deployment
+
+- name: Reconcile Rosenpass on an existing installation
+  when: rosenpass_deployment.stat.isreg | default(false)
+  block:
+    - name: Install lifecycle management helpers
+      ansible.builtin.import_tasks: install_wireguard_manager.yml
+
+    - name: Match Rosenpass service and UFW rule to peers under the management lock
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, /usr/local/lib/wireguard-manager/wireguard_manager.py, reconcile-rosenpass]
+      register: rosenpass_reconcile
+      changed_when: rosenpass_reconcile.rc == 0 and (rosenpass_reconcile.stdout | from_json).changed
+      no_log: true

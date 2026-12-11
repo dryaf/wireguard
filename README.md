@@ -244,7 +244,9 @@ Run `make vpn-client-add` to choose a client name and protection mode interactiv
 
 **iOS or Android.** Open the official WireGuard app, tap **+**, then scan the PNG from `clients/vpn/phone.zip` on a private screen, or import the extracted `phone.conf` using the file option. To export just the image, run `CLIENT_NAME=phone make vpn-client-qrcode` and open `clients/vpn/phone.png`. Both files contain the WireGuard private key and PSK. Keep the ZIP, PNG and profile in private storage and transfer them over a trusted channel. [WireGuard apps](https://www.wireguard.com/install/).
 
-**Linux desktop or router.** The first Rosenpass enrollment installs the checksum-pinned official 0.2.3 x86_64 Linux release on the server and enables `rosenpass.service`. Use a reachable server endpoint with a stable public address. Allow UDP 9999 in the provider firewall and run `make vpn-firewall-setup` on an existing installation. To select a different port before enrollment, set `rosenpass_port` in inventory for both playbooks. On the client, install a compatible Rosenpass binary, WireGuard tools and iproute2. Transfer `laptop.zip` privately. Run the following in a private directory on the Linux client. [Rosenpass installation guides](https://rosenpass.eu/docs/rosenpass-tool/guides/).
+**Linux desktop or router.** The first Rosenpass enrollment installs the checksum-pinned official 0.2.3 release on an x86_64 Linux server. Use a reachable server endpoint with a stable public address. To select a different dedicated UDP port, set `rosenpass_port` in inventory before first enrollment. The server remembers that port for future enrollments. Allow it in your provider firewall while you use Rosenpass.
+
+On the client, install a compatible Rosenpass binary, WireGuard tools and iproute2. Transfer `laptop.zip` privately. Run the following in a private directory on the Linux client. [Rosenpass installation guides](https://rosenpass.eu/docs/rosenpass-tool/guides/).
 
 ```bash
 umask 077
@@ -284,7 +286,15 @@ CLIENT_NAME=laptop make vpn-client-remove
 
 For an existing Rosenpass client with a missing `client.toml`, repeat just the add command. The manager recovers the endpoint from the saved WireGuard route rules and keeps the original keys. If an earlier migration omitted both route rules, the same command rebuilds them from the saved `client.toml`. Install the regenerated WireGuard profile on the device. Restore the client backup if both sources are missing or the rules conflict.
 
-Server setup installs a systemd check that rejects insecure peer configurations at boot and on restart. Use `sudo systemctl reload wg-quick@wg0` for peer-only changes. Reload preserves negotiated keys for retained peers and updates `rosenpass/server.toml`, including when the last dynamic peer is removed. When membership changes, the old daemon stops before WireGuard prunes peers. Systemd starts Rosenpass after reload completes. Check `sudo systemctl status rosenpass` to confirm startup. A full interface restart uses startup keys until Rosenpass completes a fresh exchange.
+Server setup installs a systemd check that rejects insecure peer configurations at boot and on restart. Use `sudo systemctl reload wg-quick@wg0` for peer-only edits. Reload preserves negotiated keys for retained peers and updates `rosenpass/server.toml`. A full interface restart uses startup keys until Rosenpass completes a fresh exchange.
+
+**Rosenpass service and firewall.** Enrolling the first Rosenpass peer enables and starts `rosenpass.service` and allows its dedicated UDP port in UFW (default `9999`). Removing the last one stops and disables the service and removes the UFW allow for IPv4 and IPv6. The verified binary, server keys and port setting stay on disk. Static PSK clients work with Rosenpass stopped. Update any separate provider firewall yourself when the first peer joins or the last one leaves.
+
+To apply this behavior to an existing deployment, run the following on the controller. It updates the helpers and reconciles the service and UFW rule without upgrading packages or restarting WireGuard.
+
+```bash
+./scripts/container playbook wireguard_rosenpass.yml --limit vpn
+```
 
 If a live revocation fails, the audit tries the remaining peers and reports the failed public keys. Rerun the same audit command to complete pending revocations.
 
