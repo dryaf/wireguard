@@ -102,7 +102,7 @@ if [[ $operation == init ]]; then
     if [[ ! -e $inventory ]]; then (set -o noclobber; : > "$inventory"); fi
     mount_file "$inventory" /run/wireguard/inventory.ini rw
 fi
-if [[ $operation == vpn-client-add || $operation == playbook ]]; then
+if [[ $operation == vpn-client-add || $operation == vpn-client-qrcode || $operation == playbook ]]; then
     output_dir=$(absolute_path "${WG_CLIENTS_DIR:-clients}")
     mkdir -p -- "$output_dir"
     chmod 700 -- "$output_dir"

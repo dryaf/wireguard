@@ -1,0 +1,49 @@
+---
+- name: Check support for the pinned Linux release
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.architecture == 'x86_64'
+      - (rosenpass_port | default(9999) | wireguard_number(1, 65535)) not in [53, 1053, 18080, wireguard_port | default(51820) | int]
+    fail_msg: The pinned upstream Linux build requires x86_64 and a dedicated Rosenpass UDP port.
+
+- name: Verify unit ownership before installing any Rosenpass files
+  ansible.builtin.command:
+    argv: ["{{ ansible_facts.python.executable }}", /usr/local/lib/wireguard-manager/wireguard_manager.py, check-rosenpass-unit]
+  changed_when: false
+  check_mode: false
+
+- name: Fetch the pinned upstream Rosenpass release
+  ansible.builtin.get_url:
+    url: https://github.com/rosenpass/rosenpass/releases/download/v0.2.3/rosenpass-x86_64-linux-0.2.3.tar
+    dest: /var/cache/rosenpass-0.2.3.tar
+    checksum: sha256:53158a8c339e3be1a9520b91c33a9e83eab05ea49af346cdb7e6eec522f2318b
+    mode: '0644'
+
+- name: Install only the checksum-verified Rosenpass executable
+  ansible.builtin.unarchive:
+    src: /var/cache/rosenpass-0.2.3.tar
+    dest: /usr/local
+    remote_src: true
+    include: [bin/rosenpass]
+    owner: root
+    group: root
+    mode: '0755'
+  register: rosenpass_binary
+
+- name: Install the Rosenpass service
+  ansible.builtin.template:
+    src: rosenpass.service.j2
+    dest: /etc/systemd/system/rosenpass.service
+    mode: '0644'
+  register: rosenpass_unit
+
+- name: Load the Rosenpass unit before onboarding
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: rosenpass_unit.changed
+
+- name: Restart an active Rosenpass instance after an executable or unit change
+  ansible.builtin.command:
+    argv: [systemctl, try-restart, rosenpass.service]
+  changed_when: true
+  when: rosenpass_binary.changed or rosenpass_unit.changed

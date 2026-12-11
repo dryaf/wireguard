@@ -1,28 +1,32 @@
-# Dependency security review — 2026-10-29
+# Dependency security review — 2026-12-11
 
-**This is not a zero-findings release.** Actionable controller SSH issues have been
-addressed, but 44 active Debian advisory IDs remain in the controller and audit
-images. A clean Python or DNS scan is not a security guarantee for the whole VPS.
+**The OSV release check still fails.** The controller and audit images each have
+the same 52 active Debian advisory IDs. The Python dependency scans, pip-audit and
+the optional DNS image scan passed. A package match warrants review. It does
+not establish whether the affected code runs in this deployment.
 
 ## OSV results
 
-OSV Scanner **2.7.0**, pinned by OCI digest in `Dockerfile`, scanned the complete
-Python locks and exported images built from this project. No project ignore list
-was used. The following counts are distinct advisory IDs, not duplicate binary
-packages or a count of proven exploitable paths.
+OSV Scanner 2.7.0 scanned the complete Python locks and exported images before
+and after the December update. Counts are distinct active advisory IDs per
+artifact. The rows overlap. No project ignore list was used.
 
 | Scanned artifact | Before | After |
 | --- | ---: | ---: |
-| Python runtime and development locks | 0 | 0 |
-| Default recursive Python requirements discovery | 4 IDs (2 vulnerabilities) | 0 |
-| Deployment controller image | 68 | 44 |
-| Development / pip-audit image | Not measured | 44 |
-| dnsfilter executable and runtime image | 0 | 0 |
+| Python runtime and development locks | 30 | 0 |
+| Default recursive Python requirements discovery | 30 | 0 |
+| Deployment controller image | 98 | 52 |
+| Development / pip-audit image | 128 | 52 |
+| dnsfilter executable and runtime image | 7 | 0 |
 
 The runtime lock contains 10 Python packages. The development lock includes those
-packages and contains 36 total. OSV also retains 25 additional advisory IDs in each
-controller image that its own analysis marks as filtered/unimportant. They are
-present in the raw JSON; they have not been deleted to make the result look better.
+packages and contains 36 total. OSV retained 26 additional advisory IDs per
+controller image in the raw reports as filtered by its own analysis.
+
+The development lock now pins filelock 4.5.1. The controller uses Python 3.14.11
+and upgrades packages from the signed Debian snapshot dated December 11. The
+DNS build retains the original source archive and uses Go 1.27.5, x/net v0.65.0
+and x/sys v0.51.0. The Dockerfile pins the image digests and module checksums.
 
 Run **`make osv-scan`** to reproduce the check. Each run creates a private directory
 under `.container/osv/run.*/` containing:
@@ -38,7 +42,7 @@ returns failure overall. GNU Make reports a failed target as exit 2, including
 when the scanner correctly returned 1 for vulnerabilities. Missing reports or
 operational errors must never be interpreted as clean results.
 
-## Changes made
+## Earlier hardening
 
 **Fixed recursive source-scan coverage.** The original checks scanned explicit
 locks and built images, but omitted the default `osv-scanner -r .` discovery path.
@@ -93,40 +97,37 @@ unavailable repository cannot silently produce an apparently updated build.
 
 ## Remaining Debian findings
 
-The configured signed snapshot is `20261029T000000Z`. The build upgrades packages
-against it. None of the remaining advisory records in this scan provides a fixed
-Debian 13 version; no additional upgrade was available in that snapshot. Replacing
-the stable distribution's core libraries with arbitrary unstable packages is not
-an appropriate automatic fix.
+The build upgrades packages against snapshot `20261211T000000Z`. None of the
+52 active advisory records in the scan lists a fixed version for Debian 13.
+The [Debian security tracker](https://security-tracker.debian.org/tracker/data/json)
+listed 50 as open on December 11 and two as undetermined for trixie,
+[CVE-2025-8941 in PAM](https://security-tracker.debian.org/tracker/CVE-2025-8941)
+and [CVE-2026-119586 in SQLite](https://security-tracker.debian.org/tracker/CVE-2026-119586).
+The scan still exits with findings. Review applicability before release and
+recheck the tracker as fixes become available.
 
 | Source package | Active advisory IDs |
 | --- | ---: |
-| glibc | 14 |
+| sqlite3 | 15 |
+| gcc-14 | 7 |
+| perl | 5 |
 | util-linux | 5 |
-| perl | 3 |
-| sqlite3 | 3 |
-| systemd | 3 |
+| glibc | 3 |
 | tar | 3 |
 | acl | 2 |
-| gcc-14 runtime libraries | 2 |
 | ncurses | 2 |
+| openssl | 2 |
 | pam | 2 |
-| zlib | 2 |
+| systemd | 2 |
 | attr | 1 |
 | bzip2 | 1 |
+| dpkg | 1 |
 | shadow | 1 |
 
-These are source-package matches: a match for systemd or GCC can refer to an
-installed library rather than a running daemon or compiler. Some records have high
-severity scores. The leading util-linux/ACL/attribute findings describe local
-privilege escalation or privileged processing of attacker-controlled paths.
-The ordinary controller runs without root, capabilities or writable system files,
-which limits those paths; this is mitigation, not proof that every finding is harmless.
-
-Some records also require upstream/distribution clarification. For example,
-[CVE-2026-85091](https://security-tracker.debian.org/tracker/CVE-2026-85091) describes
-zlib 1.3.1.2–1.3.2 while also marking Debian's 1.3.1 package as affected. This remains
-visible pending a verified resolution; the project does not silently suppress it.
+A source-package match can refer to an installed library even if the corresponding
+daemon or compiler is absent. The controller runs without root, capabilities or
+writable system files. These controls limit exposure but do not resolve the
+advisories. Treat deployment inputs and the SSH agent as sensitive.
 
 Monitor Debian security updates, advance the reviewed image digests and snapshot,
 then rerun the scans and tests. The live VPS uses its normal Debian security
@@ -145,28 +146,33 @@ receive no deployment credentials. Deployment containers receive the dedicated
 SSH-agent socket, which is a sensitive capability even though private key files
 are not mounted.
 
-Earlier release validation covered 93 regression tests, all 12 playbook syntax
-checks, lock consistency and pip-audit; upstream OpenSSH unit tests; native SSH/SFTP
-and host-key rejection; Netfilter/UFW on IPv4 and IPv6, Fail2Ban and update-origin
-checks; real DNS UDP/TCP policy/outage checks and 13 Ansible deployment/recovery
-scenarios with simulated runtime management. The full native WireGuard
-integration test is blocked by this workstation's AppArmor restrictions; no host
-security policy was relaxed.
+## December release checks
 
-The current regression suite passes all 99 tests, including client/server template
-rendering without deprecated injected fact aliases and DNS policy changes through
-real Ansible with deprecation warnings enabled. DNS management checks additionally
-exercise all eight filter-flag combinations
-against the pinned binary over UDP and TCP, including block-log attribution and
-cache counters. The Ansible deployment/recovery suite now covers 23 scenarios,
-including category changes without image rebuilds, preserved settings, unchanged
-repeat commands, failed candidate validation, rollback and rollback failure,
-check mode, and read-only status for healthy, failed and missing installations.
-All 13 playbooks pass syntax checks. Live read-only status and journal commands
-were verified on the VPS; status reported `changed=0` and both DNS redirect rules.
-The default ad resolver is added only to configuration; enabling it remains an
-explicit operator choice. Upstream policy overlap and the limits of cached/NXDOMAIN
-block accounting are documented in the README and operations guide.
+The controller ran 146 tests. One Netlink test requires Debian's pyroute2 and
+passed separately in the network test image. All 14 playbooks passed syntax
+checks. Dependency consistency, pip-audit, native OpenSSH and firewall checks
+passed. DNS checks covered eight combinations of policy flags over UDP and TCP
+and 23 Ansible deployment scenarios with simulated service management.
+
+The mobile export check decoded the QR before and after PSK rotation and matched
+both payloads to their archived profiles. A separate desktop JVM check parsed
+both payloads with [WireGuard's Android tunnel library](https://repo.maven.apache.org/maven2/com/wireguard/android/tunnel/1.0.20260102/),
+using stand-ins for Android's SDK version and numeric address parser. Physical
+device import and tunnel activation remain separate checks.
+
+An isolated Debian VM exercised the manager with a real WireGuard kernel
+interface, Rosenpass 0.2.3 and temporary client keys. The checks verified fresh
+static key generation after a damaged registry entry, rejection of a keyed
+legacy migration, recovery of a missing client TOML, and removal from both
+services. The client negotiated a tunnel and passed NAT traffic before and
+after a reboot. Reload preserved the negotiated key on both boots.
+
+The VM used local network namespaces. Provider firewall reachability, the
+management SSH path and mobile app import still require deployment-specific
+verification. Host AppArmor restrictions on the native Podman WireGuard test
+remain in place.
+
+## Earlier deployment checks
 
 The DNS-enabled setup was also completed on an Ubuntu 26.04 VPS after adding the
 confined AppArmor firewall helper. WireGuard and dnsfilter were active and enabled;

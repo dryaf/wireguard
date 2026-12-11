@@ -13,6 +13,22 @@
     - name: Validate platform and server settings
       ansible.builtin.import_tasks: tasks/validate_server_inputs.yml
 
+    - name: Install transaction helper
+      import_tasks: tasks/install_wireguard_manager.yml
+
+    - name: Validate the persisted peer registry before VPN deployment
+      ansible.builtin.command:
+        argv: ["{{ ansible_facts.python.executable }}", /usr/local/lib/wireguard-manager/wireguard_manager.py, validate]
+      register: wireguard_policy
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Require an explicit mode and a private 256-bit key for every peer
+      ansible.builtin.assert:
+        that: wireguard_policy.rc == 0
+        fail_msg: Run wireguard_disable_insecure_clients.yml --check and migrate peers before setup.
+
     - name: Update and Upgrade all packages
       ansible.builtin.apt:
         update_cache: true
@@ -28,6 +44,9 @@
         state: present
         lock_timeout: 300
 
+    - name: Install safe WireGuard reload
+      ansible.builtin.import_tasks: tasks/install_wireguard_reload.yml
+
     - name: Verify that the kernel and security policy allow WireGuard management
       ansible.builtin.command:
         argv: [wg, show, interfaces]
@@ -41,8 +60,15 @@
         group: root
         mode: '0700'
 
-    - name: Install transaction helper
-      import_tasks: tasks/install_wireguard_manager.yml
+    - name: Check for an existing Rosenpass deployment
+      ansible.builtin.stat:
+        path: /etc/wireguard/rosenpass/server.toml
+        get_checksum: false
+      register: rosenpass_installed
+
+    - name: Maintain the pinned release for existing Rosenpass deployments
+      ansible.builtin.include_tasks: tasks/install_rosenpass.yml
+      when: rosenpass_installed.stat.exists
 
     - name: Permit the confined firewall hook before deploying DNS or VPN changes
       ansible.builtin.import_tasks: tasks/configure_wireguard_apparmor.yml

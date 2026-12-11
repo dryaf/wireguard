@@ -49,6 +49,8 @@
         ansible.builtin.systemd_service:
           daemon_reload: true
       vars:
+        ssh_host_key_files: [/etc/ssh/ssh_host_rsa_key]
+        ssh_host_key_algorithms: [rsa-sha2-512, rsa-sha2-256]
         ssh_server_ports: ["{{ ansible_port | default(22) | string }}"]
         ssh_server_password_login: false
         sshd_authenticationmethods: publickey

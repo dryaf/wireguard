@@ -20,6 +20,19 @@ in the inventory and ensure it has passwordless `sudo` before applying hardening
 Python, Ansible and scanners run inside containers on your computer. On the VPS,
 WireGuard and system management run natively; dnsfilter runs in a restricted container.
 
+## Security Context / Why No Curve25519-only?
+
+On December 2, 2026, the NSA urged national security system operators to accelerate post-quantum migration. It cited recent private disclosures and adversaries collecting ciphertext for future decryption. Apple, Cloudflare, Google, Microsoft and five other companies endorsed faster migration. On December 5, Anthropic and OpenAI confirmed that unreleased models independently found mathematical weaknesses. The public statements leave the affected algorithms and attack costs unspecified. Claims of a demonstrated practical break of P-256, X25519 or Ed25519 go beyond those disclosures. [NSA advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/), [joint industry statement](https://openai.com/index/joint-statement-post-quantum-cryptography/), [December 5 disclosure](https://openai.com/index/joint-statement-recent-advances-cryptography/).
+
+Vendors have announced different transition dates. Microsoft plans to remove Windows trust in ECDSA P-256 roots on February 23, 2027. Edge plans to distrust chains using P-256 CA keys by March 15. Firefox announced a preference for hybrid key exchange and, where unavailable, P-384 ahead of X25519 and P-256. These dates and changes apply to the named products. [Microsoft Trusted Root Program](https://github.com/TrustedRootProgram/Program-Requirements/blob/main/Announcements.md), [Edge announcement](https://blogs.windows.com/msedgedev/2026/12/04/post-quantum-certificate-changes-coming-to-microsoft-edge/), [Mozilla announcement](https://blog.mozilla.org/en/mozilla/post-quantum-transition/).
+
+WireGuard uses X25519 for key agreement. Someone who records a handshake and encrypted traffic today could later recover the session keys if they can solve its elliptic-curve exchanges. This deployment also requires an independent secret in WireGuard’s handshake key derivation, which protects the keys used by ChaCha20-Poly1305. [WireGuard protocol](https://www.wireguard.com/protocol/).
+
+| Client mode | How recorded traffic is protected |
+| --- | --- |
+| `rosenpass` | Rosenpass 0.2.3 combines static Classic McEliece with ephemeral Kyber-512, the predecessor of ML-KEM. It negotiates fresh PSKs roughly every two minutes and installs them through `wg set`. Erasure of ephemeral secrets provides post-quantum forward secrecy under the protocol’s assumptions. Each end starts with a different random PSK, so the first successful tunnel handshake requires a completed exchange. [Rosenpass protocol](https://rosenpass.eu/whitepaper.pdf) |
+| `psk` | Each mobile client gets its own random 256-bit secret from `wg genpsk`. Recovering the X25519 exchanges alone leaves this secret missing. Later disclosure of the static PSK, together with a break of the recorded exchanges, exposes traffic captured during that PSK’s lifetime. Rotation limits future use of an exposed key. [WireGuard protocol](https://www.wireguard.com/protocol/) |
+
 ## 1. Prepare your computer
 
 **On your computer**, as your regular user:
@@ -40,7 +53,7 @@ Create a dedicated SSH key. Set a passphrase and do not overwrite an existing ke
 
 ```bash
 install -d -m 700 "$HOME/.ssh"
-ssh-keygen -t ed25519 -a 100 -f "$HOME/.ssh/wireguard_vps"
+ssh-keygen -t rsa -b 4096 -a 100 -f "$HOME/.ssh/wireguard_vps"
 cat "$HOME/.ssh/wireguard_vps.pub"
 ```
 
@@ -65,6 +78,7 @@ If your provider has a separate firewall, allow these incoming connections:
 | Port | Protocol | Allowed source |
 | --- | --- | --- |
 | 22 | TCP | Your current public administrator IP |
+| 9999 | UDP | Rosenpass clients only, including roaming devices |
 | 51820 | UDP | Your VPN devices; usually any source for roaming/mobile devices |
 
 Keep other incoming ports closed. **Do not expose ports 53, 1053, 18080 or 8080.**
@@ -78,7 +92,7 @@ Open the **provider's web console**, log in as `root`, and run these commands
 apt-get update
 apt-get upgrade -y
 apt-get install -y python3 sudo ca-certificates
-ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub
 ```
 
 Save the displayed `SHA256:...` value. This is the **server's** fingerprint,
@@ -115,10 +129,12 @@ make trust-host
 ```
 
 Paste the `SHA256:...` fingerprint you obtained **from the provider console**.
-You can also paste the complete `256 SHA256:... root@server (ED25519)` line;
+You can also paste the complete `4096 SHA256:... root@server (RSA)` line;
 both formats are accepted and the fingerprint must match exactly.
 If it differs, stop and investigate. Do not simply accept the fingerprint shown by
 the network connection you are trying to verify.
+
+For an existing deployment with a pinned Ed25519 host key, repeat this console verification and `make trust-host` with the RSA fingerprint before applying hardening. The SSH role serves `/etc/ssh/ssh_host_rsa_key` with RSA-SHA2-512 and RSA-SHA2-256.
 
 Test key-only SSH access using the project's patched SSH client inside its container:
 
@@ -193,16 +209,73 @@ the SSH and service checks above to verify that everything starts automatically.
 
 ## 6. Connect your phone or laptop
 
-**On your computer**, in the project directory:
+### Enroll a device
+
+Run `make vpn-client-add` to choose a client name and protection mode interactively. To supply both values non-interactively, use the project controller. The examples use the inventory alias `vpn`; add `--limit vpn` to select one host in a multi-server inventory.
 
 ```bash
-CLIENT_NAME=phone make vpn-client-add
+./scripts/container playbook wireguard_client_add.yml -e client_name=phone -e pqc_mode=psk
+./scripts/container playbook wireguard_client_add.yml -e client_name=laptop -e pqc_mode=rosenpass
 ```
 
-Install the [official WireGuard app](https://www.wireguard.com/install/) on your device
-and scan the displayed QR code. Alternatively, extract `clients/vpn/phone.zip` and
-import its `.conf` file. **The QR code and ZIP contain a private VPN key. Keep them private.**
-Create a separate client name for every device, such as `laptop`.
+**iOS or Android.** Open the official WireGuard app, tap **+**, then scan the PNG from `clients/vpn/phone.zip` on a private screen, or import the extracted `phone.conf` using the file option. To export just the image, run `CLIENT_NAME=phone make vpn-client-qrcode` and open `clients/vpn/phone.png`. Both files contain the WireGuard private key and PSK. Keep the ZIP, PNG and profile in private storage and transfer them over a trusted channel. [WireGuard apps](https://www.wireguard.com/install/).
+
+**Linux desktop or router.** The first Rosenpass enrollment installs the checksum-pinned official 0.2.3 x86_64 Linux release on the server and enables `rosenpass.service`. Use a reachable server endpoint with a stable public address. Allow UDP 9999 in the provider firewall and run `make vpn-firewall-setup` on an existing installation. To select a different port before enrollment, set `rosenpass_port` in inventory for both playbooks. On the client, install a compatible Rosenpass binary, WireGuard tools and iproute2. Transfer `laptop.zip` privately. Run the following in a private directory on the Linux client. [Rosenpass installation guides](https://rosenpass.eu/docs/rosenpass-tool/guides/).
+
+```bash
+umask 077
+unzip laptop.zip
+sudo install -d -m 0700 /etc/wireguard /etc/rosenpass/laptop
+sudo install -m 0600 laptop.conf /etc/wireguard/laptop.conf
+sudo install -m 0600 rosenpass/{secret,public,server-public,client.toml} /etc/rosenpass/laptop/
+sudo systemctl enable --now wg-quick@laptop
+sudo rosenpass exchange-config /etc/rosenpass/laptop/client.toml
+```
+
+Keep the client exchange process running. For unattended operation, supervise that command with systemd after `wg-quick@laptop`, or with procd on OpenWrt. The client TOML names the WireGuard interface `laptop`. On routers using netifd, configure the same interface name, startup PSK and the endpoint-specific UDP policy route from the generated WireGuard profile. That route lets Rosenpass reach the public endpoint while the full tunnel is starting.
+
+### Audit, revoke and rotate
+
+Before upgrading an existing deployment, connect through the VPS management address. Revoking the peer carrying an administrator’s tunnel also revokes that tunnel. With `wg0` running, preview the public keys that would be removed, then apply the same command without `--check`.
+
+```bash
+./scripts/container playbook wireguard_disable_insecure_clients.yml --check
+./scripts/container playbook wireguard_disable_insecure_clients.yml
+```
+
+The audit compares the peer blocks in `/etc/wireguard/wg0.conf` with `wg show wg0 preshared-keys`. It reports public identities only.
+
+- **Missing, invalid or all-zero PSK** on disk or in the kernel qualifies the peer for removal. Apply removes its persistent block and issues a live `wg set wg0 peer … remove`. The saved client profile remains available. Re-enrolling a removed static peer keeps its WireGuard identity and address, generates a fresh PSK and rebuilds the ZIP and QR code. Import the new profile on the device.
+- **Static key mismatch** appears under `static_psk_mismatches` when the saved and live PSKs are both valid but differ. Both audit modes leave keyed peers connected. After an interrupted rotation, the old key can still work until you repeat enrollment **without** `rotate_psk` to apply the committed server key and download the updated profile. For example, run `./scripts/container playbook wireguard_client_add.yml -e client_name=phone -e pqc_mode=psk`. Import the new profile and repeat the audit. Investigate unexpected mismatches before choosing which key to keep. Rosenpass normally replaces its startup key and is excluded from this comparison.
+- **Missing mode, duplicate identities and shared PSKs** are reported separately. Setup requires `# pqc_mode: psk` or `# pqc_mode: rosenpass` in every peer block, plus a unique nonzero key. For an unmanaged static peer with a unique secret, record its mode in the existing block. Replace reused keys before applying the configuration. If duplicates block individual rotations, revoke the affected clients and re-enroll them with fresh credentials.
+
+On an existing server, rerun `make vpn-firewall-setup` and the server setup command with your existing DNS settings after resolving audit findings. UFW defaults to dropping forwarded traffic. The managed rules forward the VPN subnet to the current WAN, allow established return traffic, and masquerade traffic from that subnet. Add explicit routed rules for any other networks this host serves.
+
+**Switching a keyed device to Rosenpass** requires fresh enrollment, including for legacy profiles without a mode. Connect through a separate management path first. Removal cuts off the old device immediately. For a managed client named `laptop`, run the following and install the new bundle on the device.
+
+```bash
+CLIENT_NAME=laptop make vpn-client-remove
+./scripts/container playbook wireguard_client_add.yml -e client_name=laptop -e pqc_mode=rosenpass
+```
+
+For an existing Rosenpass client with a missing `client.toml`, repeat just the add command. The manager recovers the endpoint from the saved WireGuard route rules and keeps the original keys. If an earlier migration omitted both route rules, the same command rebuilds them from the saved `client.toml`. Install the regenerated WireGuard profile on the device. Restore the client backup if both sources are missing or the rules conflict.
+
+Server setup installs a systemd check that rejects insecure peer configurations at boot and on restart. Use `sudo systemctl reload wg-quick@wg0` for peer-only changes. Reload preserves negotiated keys for retained peers and updates `rosenpass/server.toml`, including when the last dynamic peer is removed. When membership changes, the old daemon stops before WireGuard prunes peers. Systemd starts Rosenpass after reload completes. Check `sudo systemctl status rosenpass` to confirm startup. A full interface restart uses startup keys until Rosenpass completes a fresh exchange.
+
+If a live revocation fails, the audit tries the remaining peers and reports the failed public keys. Rerun the same audit command to complete pending revocations.
+
+To rotate one mobile PSK, use the same name and reimport the new profile or QR. The old mobile credentials stop working. A routine re-export uses the PSK in the server's peer block, even if a restored client profile contains an older PSK. To replace a Rosenpass identity, revoke the client and enroll it again.
+
+```bash
+./scripts/container playbook wireguard_client_add.yml -e client_name=phone -e pqc_mode=psk -e rotate_psk=true
+```
+
+On the VPS, verify that **each** peer shows `preshared key: (hidden)`. For a Rosenpass client, also check service health and a recent WireGuard handshake after bringing the client online. The hidden indicator alone also appears for a startup PSK.
+
+```bash
+sudo wg show wg0
+sudo systemctl status rosenpass
+```
 
 Enable the VPN on the device and open a normal website. Then **on your computer**:
 
@@ -244,7 +317,7 @@ Run these **on your computer, in the project directory**:
 | --- | --- |
 | Check SSH and administrator access | `make check-ssh` |
 | List devices | `make vpn-client-list` |
-| Show a QR code again | `CLIENT_NAME=phone make vpn-client-qrcode` |
+| Export a mobile QR image | `CLIENT_NAME=phone make vpn-client-qrcode` |
 | Revoke a device | `CLIENT_NAME=phone make vpn-client-remove` |
 | VPN status | `make vpn-server-status` |
 | Check forwarding, routing, firewall/NAT and DNS after reboot/upgrade | `make vpn-check` |
@@ -265,7 +338,7 @@ check fails. `vpn-debug` runs the same checks. See
 [diagnostic details](docs/OPERATIONS.md#checking-internet-access-after-an-upgrade).
 Existing servers need one setup run with the updated project to install automatic
 WAN detection: `DNSFILTER=yes make vpn-server-setup` if using the DNS filter.
-This also runs package updates and may briefly restart the VPN; clients are preserved.
+This also runs package updates. An interface settings change can briefly restart the VPN. Audit and migrate legacy peers first.
 
 ### Change DNS filtering
 

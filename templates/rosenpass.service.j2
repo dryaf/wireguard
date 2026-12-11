@@ -1,0 +1,23 @@
+# Managed by the WireGuard project
+[Unit]
+Description=Rosenpass key exchange for WireGuard wg0
+Requires=wg-quick@wg0.service
+After=wg-quick@wg0.service
+PartOf=wg-quick@wg0.service
+
+[Service]
+Type=exec
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/rosenpass exchange-config /etc/wireguard/rosenpass/server.toml
+ExecStartPost=/usr/bin/python3 /usr/local/lib/wireguard-manager/wireguard_manager.py wait-rosenpass ${MAINPID}
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_IPC_LOCK
+
+[Install]
+WantedBy=wg-quick@wg0.service

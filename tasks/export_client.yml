@@ -1,0 +1,39 @@
+---
+- name: Create private local archive directory
+  file:
+    path: "{{ playbook_dir }}/clients"
+    state: directory
+    mode: '0700'
+  delegate_to: localhost
+  become: false
+  run_once: true
+
+- name: Create private local archive directory for this server
+  file:
+    path: "{{ playbook_dir }}/clients/{{ inventory_hostname }}"
+    state: directory
+    mode: '0700'
+  delegate_to: localhost
+  become: false
+
+- name: Create the local archive file with private permissions before fetching
+  file:
+    path: "{{ playbook_dir }}/clients/{{ inventory_hostname }}/{{ client_name }}.{{ export_extension }}"
+    state: touch
+    mode: '0600'
+    access_time: preserve
+    modification_time: preserve
+  delegate_to: localhost
+  become: false
+
+- name: Fetch the private client export
+  no_log: true
+  diff: false
+  fetch:
+    src: "/etc/wireguard/{{ client_name }}.{{ export_extension }}"
+    dest: "{{ playbook_dir }}/clients/{{ inventory_hostname }}/{{ client_name }}.{{ export_extension }}"
+    flat: yes
+
+- name: Display local archive path
+  debug:
+    msg: "Client archive: {{ playbook_dir }}/clients/{{ inventory_hostname }}/{{ client_name }}.{{ export_extension }}"

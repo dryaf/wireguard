@@ -19,5 +19,6 @@
           - /usr/local/lib/wireguard-manager/wireguard_manager.py
           - remove
           - "{{ client_name }}"
+      no_log: true
       register: client_removal
       changed_when: (client_removal.stdout | from_json).changed | default(false)

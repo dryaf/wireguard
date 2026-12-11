@@ -5,14 +5,23 @@ FROM ghcr.io/google/osv-scanner:v2.7.0@sha256:4f3b7e2c64b9d38a5febc5a7e4a3dfef1d
 
 # Optional dnsfilter: fixed upstream source, toolchain, module sums and runtime.
 # This target also builds remotely using only this Dockerfile as its context.
-FROM docker.io/library/golang:1.27.3-trixie@sha256:c65ecfe613b539ac74c62a4c3b2c27e8f8a6076384c8f27e8a3c0f3be17cc385 AS dnsfilter-build
+FROM docker.io/library/golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS dnsfilter-build
 ENV GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org CGO_ENABLED=0 GOFLAGS=-mod=readonly GOMAXPROCS=2
 WORKDIR /src
 RUN wget --https-only --timeout=60 --tries=3 -q -O /tmp/source.tar.gz https://codeload.github.com/dryaf/dnsfilter/tar.gz/0af7f225b892b32444d9497f581ddcf237c67306 \
     && printf '%s  /tmp/source.tar.gz\n' d3964bac5adaf5536f3edbb972abdeccc80cdceb0f40db8b228744147efc8fd0 | sha256sum --check \
     && tar -xzf /tmp/source.tar.gz --strip-components=1 -C /src \
     && rm /tmp/source.tar.gz
-RUN sha256sum go.mod go.sum > /tmp/modules.sha256 \
+# The pinned upstream revision predates the x/net fixes. Pin both the updated
+# module and its x/sys requirement here for Dockerfile-only remote builds.
+RUN go mod edit -require=golang.org/x/net@v0.65.0 -require=golang.org/x/sys@v0.51.0 \
+    && printf '%s\n' \
+      'golang.org/x/net v0.65.0 h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=' \
+      'golang.org/x/net v0.65.0/go.mod h1:ZX1VKpGHFtZWlJzoohc4zR6CQMLvEsAdDFWxAOLWRwQ=' \
+      'golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=' \
+      'golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=' >> go.sum \
+    && LC_ALL=C sort -o go.sum go.sum \
+    && sha256sum go.mod go.sum > /tmp/modules.sha256 \
     && go mod download \
     && go mod verify \
     && sha256sum --check /tmp/modules.sha256
@@ -29,10 +38,10 @@ STOPSIGNAL SIGTERM
 ENTRYPOINT ["/dns-filter"]
 CMD ["-configFile", "/etc/dnsfilter.yml"]
 
-FROM docker.io/library/python:3.14.10-slim-trixie@sha256:cd89c30eda26ee911a4611b18680086e0ea42e6f5f8cbe653d07fa7958c9cec8 AS os-base
+FROM docker.io/library/python:3.14.11-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS os-base
 
 # Immutable, signed Debian repositories also fix the OS dependency resolution.
-ARG DEBIAN_SNAPSHOT=20261029T000000Z
+ARG DEBIAN_SNAPSHOT=20261211T000000Z
 RUN printf 'Types: deb\nURIs: https://snapshot.debian.org/archive/debian/%s/\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\nCheck-Valid-Until: no\n\nTypes: deb\nURIs: https://snapshot.debian.org/archive/debian-security/%s/\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\nCheck-Valid-Until: no\n' "$DEBIAN_SNAPSHOT" "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/debian.sources \
     && apt-get update --error-on=any \
     && apt-get upgrade --yes --no-install-recommends \
@@ -134,14 +143,14 @@ ENTRYPOINT ["python", "scripts/container_cli.py"]
 
 FROM python-deps AS network-tools
 RUN apt-get update --error-on=any \
-    && apt-get install --yes --no-install-recommends wireguard-tools iproute2 iptables procps systemd dbus ufw fail2ban python3-systemd unattended-upgrades openssh-server apparmor \
+    && apt-get install --yes --no-install-recommends wireguard-tools qrencode zbar-tools python3-pyroute2 iproute2 iptables procps systemd dbus ufw fail2ban python3-systemd unattended-upgrades openssh-server apparmor \
     && rm -rf /var/lib/apt/lists/* /tmp/ansible /tmp/wireguard /tmp/cache
 
 FROM network-tools AS network-tests
 COPY --from=controller /workspace /workspace
 COPY --from=controller /opt/collections /opt/collections
 RUN mkdir -p /usr/local/lib/wireguard-manager \
-    && cp files/wireguard_manager.py files/wireguard_firewall.py filter_plugins/wireguard.py /usr/local/lib/wireguard-manager/ \
+    && cp files/wireguard_manager.py files/wireguard_update_only.py files/wireguard_policy.py files/wireguard_rosenpass.py files/wireguard_firewall.py filter_plugins/wireguard.py /usr/local/lib/wireguard-manager/ \
     && chmod 700 /usr/local/lib/wireguard-manager /usr/local/lib/wireguard-manager/*.py \
     && rm -rf /tmp/ansible /tmp/wireguard /tmp/cache
 

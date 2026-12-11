@@ -2,6 +2,7 @@
 
 import json
 import os
+from unittest.mock import patch
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +16,15 @@ from wireguard_manager import WireGuardManager, atomic_write
 
 
 def run_tests(environment):
+    run_command(["ip", "link", "add", "wg0", "type", "dummy"])
+    try:
+        run_command(["ip", "address", "add", "10.99.0.1/24", "dev", "wg0"])
+        exercise_firewall(environment)
+    finally:
+        run_command(["ip", "link", "delete", "wg0"])
+
+
+def exercise_firewall(environment):
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
         marker = directory / "inject"
@@ -84,7 +94,20 @@ sys.exit(result.returncode)
         assert firewall.up("1.1.1.1", "wan0") is True
         assert firewall.up("1.1.1.1", "wan0") is False
         previous = firewall.owned_rules()
-        assert sum(len(lines) for lines in previous.values()) == 4
+        assert sum(len(lines) for lines in previous.values()) == 5
+        assert all("10.99.0.0/24" in line for line in previous["filter"])
+        assert any("-o wg0 " in line and "--ctstate RELATED,ESTABLISHED" in line for line in previous["filter"])
+        assert any("-s 10.99.0.0/24 " in line and "-j MASQUERADE" in line for line in previous["nat"])
+        with patch.object(manager, "reconcile_rosenpass", side_effect=OperationError("Rosenpass unavailable")):
+            try:
+                manager.apply(candidate)
+            except OperationError as error:
+                assert "previous configuration was restored" in str(error), str(error)
+            else:
+                raise AssertionError("Rosenpass activation failure was reported as successful")
+        assert firewall.owned_rules() == previous
+        assert (directory / "wg0.conf").read_text() == original
+        print("PASS: failed Rosenpass activation restores prior DNS redirect and VPN configuration")
         for mode in ("error", "kill"):
             marker.write_text(mode)
             try:

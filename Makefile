@@ -13,7 +13,7 @@ vpn-server-status: ## Get the VPN server status
 vpn-firewall-setup: ## Configure the WireGuard firewall
 server-hardening: ## Apply the pinned devsec.hardening roles
 vpn-client-add: ## Add or re-export a client
-vpn-client-qrcode: ## Display a client's QR code
+vpn-client-qrcode: ## Export a client's private mobile QR image
 vpn-client-remove: ## Remove a client
 vpn-client-list: ## List clients
 vpn-check: ## Check server forwarding, WireGuard, routes, firewall/NAT and DNS without changes

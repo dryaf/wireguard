@@ -117,19 +117,19 @@ def known_host_name(host, port):
 
 
 def fingerprint_from_console(value):
-    """Accept a SHA-256 token or one ED25519 ssh-keygen fingerprint line."""
+    """Accept a SHA-256 token or one RSA ssh-keygen fingerprint line."""
     value = value.strip()
     fields = value.split()
     fingerprint = ""
     if "\n" not in value and "\r" not in value and value.count("SHA256:") == 1:
         if len(fields) == 1:
             fingerprint = fields[0]
-        elif len(fields) >= 3 and fields[0] == "256" and fields[-1] == "(ED25519)":
+        elif len(fields) >= 3 and fields[0].isdigit() and fields[-1] == "(RSA)":
             # Only the fingerprint field carries trust. Never search the comment
             # for a matching value or accept several pasted fingerprint records.
             fingerprint = fields[1]
     if not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint):
-        raise ValueError("Invalid fingerprint format: paste the SHA256:... value or one full ED25519 "
+        raise ValueError("Invalid fingerprint format: paste the SHA256:... value or one full RSA "
                          "fingerprint line from the server console; known_hosts was not changed")
     return fingerprint
 
@@ -143,16 +143,16 @@ def update_known_hosts(trust):
         for name, host, port, _ in servers():
             keys = ""
             if trust:
-                keys = run("ssh-keyscan", "-T", "10", "-p", str(port), "-t", "ed25519", host,
+                keys = run("ssh-keyscan", "-T", "10", "-p", str(port), "-t", "rsa", host,
                            text=True, stdout=subprocess.PIPE).stdout
                 if not keys.strip():
-                    raise ValueError(f"No ED25519 host key received from {name}")
+                    raise ValueError(f"No RSA host key received from {name}")
                 candidate = Path(temporary) / "candidate"
                 candidate.write_text(keys)
                 fingerprints = run("ssh-keygen", "-E", "sha256", "-lf", str(candidate), text=True, stdout=subprocess.PIPE).stdout
                 print(f"{name} ({host}:{port}):\n{fingerprints}", end="")
                 expected = fingerprint_from_console(input(
-                    "Paste the fingerprint from the server console/provider (SHA256:... or full ED25519 line): "))
+                    "Paste the fingerprint from the server console/provider (SHA256:... or full RSA line): "))
                 actual = {line.split()[1] for line in fingerprints.splitlines()}
                 if actual != {expected}:
                     raise ValueError("Fingerprint mismatch; known_hosts was not changed")
@@ -169,7 +169,7 @@ def monitor(dnsfilter_only=False, follow=True):
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", user):
         raise ValueError(f"Set a valid ansible_user for {name}")
     print(f"{'Following logs for' if follow else 'Recent logs for'} {name} ({host}:{port})", flush=True)
-    args = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "Compression=no", "-o", "ForwardAgent=no", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={KNOWN_HOSTS}",
+    args = ["ssh", "-o", "HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "Compression=no", "-o", "ForwardAgent=no", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={KNOWN_HOSTS}",
             "-p", str(port), "-l", user]
     if sys.stdin.isatty():
         args.append("-t")
@@ -193,7 +193,7 @@ def check_ssh():
         user = str(variables.get("ansible_user", ""))
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", user):
             raise ValueError(f"Set a valid ansible_user for {name}")
-        args = ["ssh", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
+        args = ["ssh", "-o", "HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
                 "-o", "KbdInteractiveAuthentication=no", "-o", "Compression=no", "-o", "ForwardAgent=no",
                 "-o", "ConnectTimeout=15", "-o", "ConnectionAttempts=1", "-o", "StrictHostKeyChecking=yes",
                 "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-p", str(port), "-l", user]

@@ -1,7 +1,7 @@
 ---
 - name: Create private directory for WireGuard management helpers
   file:
-    path: /usr/local/lib/wireguard-manager
+    path: "{{ wireguard_helper_dir | default('/usr/local/lib/wireguard-manager') }}"
     state: directory
     owner: root
     group: root
@@ -10,7 +10,7 @@
 - name: Install WireGuard management helpers
   copy:
     src: "{{ item.src }}"
-    dest: "/usr/local/lib/wireguard-manager/{{ item.dest }}"
+    dest: "{{ wireguard_helper_dir | default('/usr/local/lib/wireguard-manager') }}/{{ item.dest }}"
     owner: root
     group: root
     mode: '0700'
@@ -18,3 +18,6 @@
     - {src: 'filter_plugins/wireguard.py', dest: 'wireguard.py'}
     - {src: 'files/wireguard_manager.py', dest: 'wireguard_manager.py'}
     - {src: 'files/wireguard_firewall.py', dest: 'wireguard_firewall.py'}
+    - {src: 'files/wireguard_policy.py', dest: 'wireguard_policy.py'}
+    - {src: 'files/wireguard_rosenpass.py', dest: 'wireguard_rosenpass.py'}
+    - {src: 'files/wireguard_update_only.py', dest: 'wireguard_update_only.py'}

@@ -1,0 +1,21 @@
+---
+- name: Install kernel WireGuard update-only support for the system Python
+  ansible.builtin.apt:
+    name: python3-pyroute2
+    state: present
+
+- name: Create the wg0 service override directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/wg-quick@wg0.service.d
+    state: directory
+    mode: '0755'
+
+- name: Validate wg0 at startup and preserve negotiated keys during reload
+  ansible.builtin.copy:
+    src: wg0-reload.conf
+    dest: /etc/systemd/system/wg-quick@wg0.service.d/50-wireguard-manager.conf
+    mode: '0644'
+
+- name: Load the managed reload command including after an interrupted deployment
+  ansible.builtin.systemd_service:
+    daemon_reload: true

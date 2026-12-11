@@ -1,0 +1,169 @@
+"""Provision Rosenpass identities and generate configuration for version 0.2.3."""
+
+import hashlib
+import ipaddress
+import json
+from pathlib import Path
+import re
+import socket
+import tempfile
+import time
+
+from wireguard import wireguard_safe_client_name
+from wireguard_firewall import OperationError
+
+
+UNIT = "rosenpass.service"
+MANAGED_UNIT = "# Managed by the WireGuard project"
+# Exact bytes of the project's original unit, before the ownership marker.
+LEGACY_UNIT_SHA256 = "87c4a74a3768680004cb1021a61197131550ee757f5796e9648de6b94c0c30dd"
+
+
+def check_service(run, *, allow_missing=False, path=Path("/etc/systemd/system/rosenpass.service")):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise OperationError("Refusing to replace a linked or non-regular Rosenpass unit")
+    if path.exists():
+        content = path.read_bytes()
+        if not (content.startswith(MANAGED_UNIT.encode() + b"\n") or
+                hashlib.sha256(content).hexdigest() == LEGACY_UNIT_SHA256):
+            raise OperationError("Existing Rosenpass service belongs to another deployment")
+        fragment = run(["systemctl", "show", "--property=FragmentPath", "--value", UNIT]).strip()
+        if fragment and fragment != str(path):
+            raise OperationError("Loaded Rosenpass service belongs to another deployment")
+        return
+    if allow_missing:
+        # Cover vendor units, transient units and aliases outside /etc as well.
+        # Listing a specific absent unit exits nonzero on some systemd
+        # versions. Query the complete lists so command failures stay fatal.
+        for command in (["list-unit-files"], ["list-units", "--all"]):
+            units = run(["systemctl", *command, "--plain", "--no-legend", "--no-pager"])
+            if any(line.split()[:1] == [UNIT] for line in units.splitlines()):
+                raise OperationError("Existing Rosenpass service belongs to another deployment")
+        return
+    raise OperationError("Expected a project-owned Rosenpass service")
+
+
+def keypair(directory, run, *, create):
+    if not directory.exists():
+        if not create:
+            raise OperationError("Missing established Rosenpass identity. Restore it from backup.")
+        directory.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory.parent) as temp:
+            stage = Path(temp) / "identity"
+            stage.mkdir(mode=0o700)
+            run(["rosenpass", "gen-keys", "--public-key", str(stage / "public"),
+                 "--secret-key", str(stage / "secret")])
+            for path in stage.iterdir():
+                path.chmod(0o600)
+            stage.rename(directory)
+    for name in ("public", "secret"):
+        path = directory / name
+        if not path.is_file() or path.is_symlink() or not path.stat().st_size:
+            raise OperationError("Incomplete Rosenpass identity. Restore the original keypair.")
+        path.chmod(0o600)
+
+
+def config(identity, listen, peers):
+    lines = [f'public_key = {json.dumps(str(identity / "public"))}',
+             f'secret_key = {json.dumps(str(identity / "secret"))}',
+             f'listen = {json.dumps(listen)}']
+    if not peers:
+        lines.append("peers = []")
+    for public, device, key, endpoint in peers:
+        lines.extend(["", "[[peers]]", f"public_key = {json.dumps(str(public))}",
+                      f"device = {json.dumps(device)}", f"peer = {json.dumps(key)}"])
+        if endpoint:
+            lines.append(f"endpoint = {json.dumps(endpoint)}")
+    return "\n".join(lines) + "\n"
+
+
+def listeners(port):
+    if not 1 <= port <= 65535:
+        raise OperationError("Invalid Rosenpass listen port")
+    # Linux normally accepts IPv4 on the IPv6 wildcard. Binding both wildcard
+    # sockets in that case makes Rosenpass exit with EADDRINUSE.
+    ipv6 = Path("/proc/sys/net/ipv6")
+    listen = [f"0.0.0.0:{port}"]
+    if ipv6.exists() and (ipv6 / "conf/all/disable_ipv6").read_text().strip() == "0":
+        if (ipv6 / "bindv6only").read_text().strip() == "0":
+            listen.clear()
+        listen.append(f"[::]:{port}")
+    return listen
+
+
+def wait_ready(run, port, pid, timeout=8):
+    """Only accept sockets owned by the service's current main process."""
+    if pid <= 0:
+        raise OperationError("Rosenpass has no running main process")
+    families = ["-6" if address.startswith("[") else "-4" for address in listeners(port)]
+    deadline = time.monotonic() + timeout
+    while True:
+        if all(f"pid={pid}," in run(["ss", family, "-Hlunp", "sport", "=", f":{port}"])
+               for family in families):
+            return
+        if time.monotonic() >= deadline or not Path(f"/proc/{pid}").exists():
+            raise OperationError(f"Rosenpass failed to bind its UDP listener on port {port}")
+        time.sleep(0.2)
+
+
+def server_config(root, peers, port):
+    entries = []
+    for peer in peers:
+        if peer.mode == "rosenpass":
+            if not wireguard_safe_client_name(peer.name):
+                raise OperationError("Rosenpass requires a named managed peer")
+            public = root / "clients" / peer.name / "public"
+            if not public.is_file():
+                raise OperationError("Missing Rosenpass client public key")
+            entries.append((public, "wg0", peer.key, None))
+    return config(root / "server", listeners(port), entries)
+
+
+def client_config(name, endpoint, port, server_public):
+    # Pin the UDP route exception to the public endpoint's exact
+    # address and port so Rosenpass can negotiate before the full tunnel works.
+    host = endpoint.rsplit(":", 1)[0].strip("[]")
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
+    address = ipaddress.ip_address(addresses[0][4][0])
+    return client_config_for_address(name, address, port, server_public)
+
+
+def client_config_for_address(name, address, port, server_public):
+    destination = f"[{address}]" if address.version == 6 else str(address)
+    root = Path("/etc/rosenpass") / name
+    toml = config(root, [], [(root / "server-public", name, server_public, f"{destination}:{port}")])
+    rule = f"to {address}/{address.max_prefixlen} ipproto udp dport {port} table main"
+    hooks = f"PostUp = ip -{address.version} rule add {rule}\nPreDown = ip -{address.version} rule del {rule}\n"
+    return toml, hooks
+
+
+def missing_client_hooks(name, profile, toml, port, server_public):
+    """Repair earlier exports from the pinned endpoint, without a DNS lookup."""
+    endpoint = re.search(r'^endpoint = "\[?([0-9a-fA-F.:]+)\]?:(\d+)"$', toml, re.MULTILINE)
+    if not endpoint:
+        raise OperationError("Cannot determine the saved Rosenpass endpoint. Restore the client backup.")
+    expected, hooks = client_config_for_address(name, ipaddress.ip_address(endpoint[1]), port, server_public)
+    if toml.strip() != expected.strip():
+        raise OperationError("Saved Rosenpass configuration differs from the managed client. Check the client backup.")
+    existing = [line.strip() for line in profile.splitlines()
+                if re.match(r"^\s*(PostUp|PreDown)\s*=", line, re.IGNORECASE)
+                and f"ipproto udp dport {port} " in line]
+    if not existing:
+        return hooks
+    if existing != hooks.splitlines():
+        raise OperationError("Conflicting Rosenpass route rules. Check the client backup.")
+    return ""
+
+
+def recover_client_config(name, profile, port, server_public):
+    """Rebuild only from a single matching pair of managed route hooks."""
+    routes = [line.strip() for line in profile.splitlines()
+              if re.match(r"^\s*(PostUp|PreDown)\s*=", line, re.IGNORECASE)]
+    if len(routes) == 2:
+        match = re.fullmatch(r"PostUp = ip -[46] rule add to ([0-9a-fA-F.:]+)/.*", routes[0])
+        if match:
+            address = ipaddress.ip_address(match[1])
+            toml, expected = client_config_for_address(name, address, port, server_public)
+            if routes == expected.splitlines():
+                return toml
+    raise OperationError("Cannot recover client.toml without matching Rosenpass routes. Restore the client backup.")

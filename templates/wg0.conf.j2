@@ -9,4 +9,5 @@ MTU = {{ wireguard_mtu | default(1280) | wireguard_number(1280, 65535) }}
 PostUp = /usr/local/lib/wireguard-manager/wireguard_firewall.py up --dns {{ ((wireguard_address | wireguard_gateway) if dnsfilter_enabled | default(false) else dns_server) | wireguard_ipv4 }} --wan auto{{ ' --dns-port 1053' if dnsfilter_enabled | default(false) else '' }}
 PostDown = /usr/local/lib/wireguard-manager/wireguard_firewall.py down
 
+{# The manager merges validated [Peer] blocks with their PresharedKey under the server lock. #}
 {{ wireguard_existing_peers | default('') }}

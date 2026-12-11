@@ -1,12 +1,15 @@
 """Explicit integration entry point; requires a disposable systemd container."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
@@ -15,6 +18,173 @@ sys.path[:0] = [str(ROOT / "files"), str(ROOT / "filter_plugins")]
 from wireguard import FilterModule
 from wireguard_firewall import OperationError, run_command
 from wireguard_manager import WireGuardManager, atomic_write
+from wireguard_policy import split_peers, usable_key
+
+
+def check_mobile_exports(environment):
+    """Use real key and QR tools even when kernel WireGuard access is unavailable."""
+    def run(argv, stdin=None):
+        if argv == ["wg", "show", "interfaces"]:
+            return "wg0\n"
+        if argv == ["wg", "show", "wg0", "listen-port"]:
+            return "51820\n"
+        if argv[:2] == ["ip", "-j"]:
+            return '[{"addr_info":[{"family":"inet","local":"10.99.0.1","prefixlen":24}]}]'
+        if argv[:2] == ["wg-quick", "strip"]:
+            return Path(argv[2]).read_text()
+        if argv[:2] == ["wg", "syncconf"]:
+            return ""
+        return run_command(argv, stdin=stdin)
+
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        manager = WireGuardManager(root, runner=run)
+        manager.initialize_key()
+        atomic_write(manager.config_path, "[Interface]\nPrivateKey = " + (root / "privatekey").read_text() + "\n")
+        template = root / "client.template"
+        template.write_text(environment.get_template("client.conf.j2").render(
+            client_address="$WG_CLIENT_ADDRESS", client_private_key={"stdout": "$WG_CLIENT_PRIVATE_KEY"},
+            server_public_key={"stdout": "$WG_SERVER_PUBLIC_KEY"}, wireguard_gateway_ip="$WG_GATEWAY_IP",
+            wireguard_port="$WG_SERVER_PORT", ansible_host="192.0.2.1",
+        ))
+        previous = None
+        for rotate in (False, True):
+            manager.add("phone", template, "psk", rotate_psk=rotate)
+            manager.qr("phone")
+            profile = (root / "phone.conf").read_bytes()
+            client = split_peers(profile.decode())[1][0]
+            server = split_peers(manager.server_config())[1][0]
+            assert client.mode == server.mode == "psk" and usable_key(client.psk)
+            assert previous != client.psk == server.psk
+            previous = client.psk
+            with zipfile.ZipFile(root / "phone.zip") as bundle:
+                assert bundle.read("phone.conf") == profile
+                assert bundle.read("phone.png") == (root / "phone.png").read_bytes()
+            decoded = subprocess.check_output(["zbarimg", "--nodbus", "--quiet", "--raw", root / "phone.png"])
+            assert decoded == profile + b"\n", "Mobile QR does not match the exported profile"
+    print("PASS: real mobile QR payload matches the profile before and after PSK rotation")
+
+
+@contextmanager
+def rosenpass_fixture(bindir):
+    # Keep the actual service sandbox and readiness command. Only the daemon
+    # is replaced by a process that binds the same UDP addresses.
+    from wireguard_rosenpass import listeners
+
+    root = Path("/etc/wireguard/rosenpass")
+    root.mkdir(mode=0o700)
+    validator = bindir / "rosenpass"
+    validator.write_text('#!/bin/sh\ntest "$1" = validate && test -s "$2"\n')
+    validator.chmod(0o700)
+    unit = Path("/etc/systemd/system/rosenpass.service")
+    fixture = root / "listen.py"
+    fixture.write_text("""import socket, sys, time
+sockets = []
+for family in sys.argv[1:]:
+    listener = socket.socket(int(family), socket.SOCK_DGRAM)
+    listener.bind(("", 9999))
+    sockets.append(listener)
+time.sleep(60)
+""")
+    families = " ".join(str(int(socket.AF_INET6 if address.startswith("[") else socket.AF_INET))
+                        for address in listeners(9999))
+    atomic_write(root / "port", "9999")
+    template = (ROOT / "templates/rosenpass.service.j2").read_text()
+    unit.write_text(template.replace("Restart=on-failure", "Restart=no").replace(
+        "ExecStart=/usr/local/bin/rosenpass exchange-config /etc/wireguard/rosenpass/server.toml",
+        f"ExecStart=/usr/bin/python3 {fixture} {families}"))
+    try:
+        run_command(["systemctl", "daemon-reload"])
+        run_command(["systemctl", "enable", "--now", "rosenpass.service"])
+        WireGuardManager().check_rosenpass_listener(9999)
+        yield root
+    finally:
+        run_command(["systemctl", "disable", "--now", "rosenpass.service"])
+        unit.unlink()
+        validator.unlink()
+        shutil.rmtree(root)
+        run_command(["systemctl", "daemon-reload"])
+
+
+def check_rosenpass_service(bindir):
+    with rosenpass_fixture(bindir) as root:
+        # Simulate removal of the final dynamic peer from wg0.conf. Exercise
+        # the real ordering between wg-quick's ExecReload and its dependent.
+        pid = ["systemctl", "show", "-p", "MainPID", "--value", "rosenpass.service"]
+        before = run_command(pid)
+        atomic_write(root / "server.toml", "[[peers]]\n")
+        run_command(["systemctl", "reload", "wg-quick@wg0"])
+        for _ in range(100):
+            state = run_command(["systemctl", "show", "-p", "ActiveState", "--value", "rosenpass.service"])
+            if state.strip() == "active":
+                break
+            time.sleep(0.1)
+        assert state.strip() == "active"
+        WireGuardManager().check_rosenpass_listener(9999)
+        after = run_command(pid)
+        assert after != before and int(after) > 0
+        assert "peers = []" in (root / "server.toml").read_text()
+        run_command(["systemctl", "reload", "wg-quick@wg0"])
+        assert run_command(pid) == after
+        print("PASS: wg-quick reload prunes stale Rosenpass membership and skips redundant restarts")
+        run_command(["systemctl", "stop", "rosenpass.service"])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy:
+            busy.bind(("0.0.0.0", 9999))
+            try:
+                run_command(["systemctl", "start", "rosenpass.service"])
+            except OperationError:
+                run_command(["systemctl", "reset-failed", "rosenpass.service"])
+            else:
+                raise AssertionError("Occupied UDP port passed Rosenpass startup")
+    print("PASS: systemd verifies the Rosenpass listener and rejects a port conflict")
+
+
+def check_reload_service():
+    # Exercise systemd's shipped drop-in and real manager even on builders
+    # where AppArmor limits the kernel WireGuard phase.
+    dropin = Path("/etc/systemd/system/wg-quick@wg0.service.d")
+    dropin.mkdir()
+    config = Path("/etc/wireguard/wg0.conf")
+    with tempfile.TemporaryDirectory() as temp:
+        fixture = Path(temp)
+        for tool, command in {
+            "wg": 'case "$1" in show) echo wg0;; syncconf) cat > "$WG_TEST_INPUT";; *) exit 1;; esac',
+            "wg-quick": 'test "$1" = strip && cat "$2"',
+        }.items():
+            executable = fixture / tool
+            executable.write_text("#!/bin/sh\n" + command + "\n")
+            executable.chmod(0o700)
+        atomic_write(config, "[Interface]\nListenPort = 51820\n")
+        override = dropin / "fixture.conf"
+        override.write_text(f"[Service]\nExecStart=\nExecStart=/bin/true\nExecStop=\nExecStop=/bin/true\n"
+                            f"Environment=PATH={fixture}:/usr/bin:/bin WG_TEST_INPUT={fixture}/applied\n")
+        managed = dropin / "50-wireguard-manager.conf"
+        managed.write_bytes((ROOT / "files/wg0-reload.conf").read_bytes())
+        try:
+            run_command(["systemctl", "daemon-reload"])
+            valid = config.read_text()
+            key = run_command(["wg", "genkey"]).strip()
+            atomic_write(config, valid + f"[Peer]\nPublicKey = {key}\n")
+            try:
+                run_command(["systemctl", "start", "wg-quick@wg0"])
+            except OperationError:
+                assert run_command(["systemctl", "show", "-p", "Result", "--value", "wg-quick@wg0"]).strip() == "exit-code"
+            else:
+                raise AssertionError("systemd allowed an unkeyed peer to start")
+            atomic_write(config, valid)
+            run_command(["systemctl", "reset-failed", "wg-quick@wg0"])
+            run_command(["systemctl", "start", "wg-quick@wg0"])
+            run_command(["systemctl", "reload", "wg-quick@wg0"])
+            assert (fixture / "applied").read_text() == config.read_text()
+            check_rosenpass_service(fixture)
+        finally:
+            run_command(["systemctl", "stop", "wg-quick@wg0"])
+            override.unlink()
+            managed.unlink()
+            dropin.rmdir()
+            config.unlink()
+            run_command(["systemctl", "daemon-reload"])
+    print("PASS: systemd rejects unkeyed startup and invokes the managed reload (simulated wg tools)")
 
 
 def main():
@@ -37,6 +207,10 @@ def main():
     from test_native_firewall import run_tests
     from test_apparmor_policy import check_profile_syntax
     check_profile_syntax()
+    check_mobile_exports(environment)
+    subprocess.run(["/usr/bin/python3", str(ROOT / "tests/test_netlink_message.py")], check=True)
+    subprocess.run(["/usr/bin/python3", "/usr/local/lib/wireguard-manager/wireguard_manager.py", "check-rosenpass-unit"], check=True)
+    check_reload_service()
     run_tests(environment)
     platform_checks(environment)
     if sys.argv[1:] == ["--firewall-only"]:
@@ -81,6 +255,7 @@ sys.exit(result.returncode)
     wrapper.chmod(0o700)
     dropin = Path("/etc/systemd/system/wg-quick@wg0.service.d")
     dropin.mkdir(parents=True)
+    (dropin / "50-wireguard-manager.conf").write_bytes((ROOT / "files/wg0-reload.conf").read_bytes())
     (dropin / "test.conf").write_text('[Service]\nEnvironment="PATH=/tmp/wg-release-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n')
     run_command(["systemctl", "daemon-reload"])
     run_command(["iptables", "-A", "FORWARD", "-i", "wan0", "-m", "comment", "--comment", "unrelated-release-rule", "-j", "ACCEPT"])
@@ -88,7 +263,7 @@ sys.exit(result.returncode)
     assert "wg0" in run_command(["wg", "show", "interfaces"]).split()
     assert manager.firewall.up("1.1.1.1", "wan0") is False
     previous_rules = manager.firewall.owned_rules()
-    assert sum(len(lines) for lines in previous_rules.values()) == 4
+    assert sum(len(lines) for lines in previous_rules.values()) == 5
 
     atomic_write(candidate, environment.get_template("wg0.conf.j2").render(**dict(values, dns_server="2.2.2.2")))
     for mode in ("error", "kill"):
@@ -114,12 +289,11 @@ sys.exit(result.returncode)
         server_public_key={"stdout": "$WG_SERVER_PUBLIC_KEY"}, wireguard_gateway_ip="$WG_GATEWAY_IP",
         wireguard_port="$WG_SERVER_PORT", ansible_host="2001:db8::1",
     ))
-    manager.add("alice", profile_template)
+    manager.add("alice", profile_template, "psk")
     public = manager.profile_keys((directory / "alice.conf").read_text())[1]
     managed = config.read_text()
     (directory / "alice.conf").unlink()
     atomic_write(config, managed + f"\n[Peer]\nPublicKey = {public}\nAllowedIPs = 10.99.0.3/32\n")
-    manager.sync()
     try:
         manager.remove("alice")
     except OperationError as error:
@@ -132,7 +306,7 @@ sys.exit(result.returncode)
     assert public not in run_command(["wg", "show", "wg0", "peers"]).split()
     print("PASS: missing-profile revocation with real kernel peers")
 
-    manager.add("bob", profile_template)
+    manager.add("bob", profile_template, "psk")
     public = manager.profile_keys((directory / "bob.conf").read_text())[1]
     run_command(["wg", "set", "wg0", "peer", public, "remove"])
     assert manager.apply(candidate)["changed"] is False
@@ -143,6 +317,43 @@ sys.exit(result.returncode)
     assert public in run_command(["wg", "show", "wg0", "peers"]).split()
     assert manager.firewall.owned_rules() == previous_rules
     print("PASS: unchanged setup repairs peer drift and a missing interface")
+
+    # Set a different runtime PSK, as Rosenpass would. A config reconciliation
+    # must preserve it even though the persisted peer has its startup key.
+    static_config = config.read_text()
+    with rosenpass_fixture(bindir) as root:
+        for relative in ("server/public", "server/secret", "clients/bob/public"):
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(path, "test key")
+        atomic_write(config, static_config.replace("# pqc_mode: psk", "# pqc_mode: rosenpass"))
+        negotiated = run_command(["wg", "genpsk"]).strip()
+        run_command(["wg", "set", "wg0", "peer", public, "preshared-key", "/dev/stdin"], stdin=negotiated)
+        run_command(["systemctl", "reload", "wg-quick@wg0"])
+        assert manager.live_psks()[public] == negotiated
+        assert public in (root / "server.toml").read_text()
+        assert not manager.audit(True)["static_psk_mismatches"]
+        atomic_write(config, static_config)
+        assert manager.audit(True)["static_psk_mismatches"] == [public]
+        run_command(["systemctl", "reload", "wg-quick@wg0"])
+        assert "peers = []" in (root / "server.toml").read_text()
+        assert not manager.audit(True)["static_psk_mismatches"]
+    print("PASS: reload preserves a negotiated kernel PSK and reconciles static key drift")
+
+    legacy = run_command(["wg", "pubkey"], stdin=run_command(["wg", "genkey"])).strip()
+    run_command(["wg", "set", "wg0", "peer", legacy, "allowed-ips", "10.99.0.250/32"])
+    atomic_write(config, static_config + f"\n[Peer]\nPublicKey = {legacy}\nAllowedIPs = 10.99.0.250/32\n")
+    with tempfile.TemporaryDirectory() as temp:
+        inventory = Path(temp) / "hosts"
+        inventory.write_text("[servers]\nfixture ansible_connection=local\n")
+        audit = ["ansible-playbook", "-i", str(inventory), "wireguard_disable_insecure_clients.yml"]
+        for check in (True, False):
+            result = run_command(audit + (["--check"] if check else []))
+            assert legacy in result
+            assert (legacy in manager.live_psks()) == check
+            assert (legacy in config.read_text()) == check
+            assert manager.live_psks()[public] in static_config
+    print("PASS: audit playbook dry-run and targeted kernel revocation")
 
     run_command(["systemctl", "stop", "wg-quick@wg0"])
     assert not any(manager.firewall.owned_rules().values())
@@ -219,9 +430,18 @@ assert not any(module.match_whitelist_string(pattern, origin) for pattern in pat
     dnsfilter_config.write_text("# Fixture marks the managed DNS filter as installed\n")
     run_command(["ufw", "allow", "53"])
     run_command(["ufw", "allow", "8080/tcp"])
+    # Upgrade a running legacy hook with a source-unrestricted masquerade.
+    config = Path("/etc/wireguard/wg0.conf")
+    helper = "/usr/local/lib/wireguard-manager/wireguard_firewall.py"
+    atomic_write(config, f"[Interface]\nPostUp = {helper} up --dns 1.1.1.1 --wan auto\nPostDown = {helper} down\n")
+    run_command(["ip", "link", "add", "wg0", "type", "dummy"])
+    run_command(["ip", "address", "add", "10.77.0.1/24", "dev", "wg0"])
+    run_command(["iptables", "-t", "nat", "-A", "POSTROUTING", "-o", "wan0", "-m", "comment",
+                 "--comment", "wireguard-manager:wg0", "-j", "MASQUERADE"])
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         (root / "templates").symlink_to(ROOT / "templates", target_is_directory=True)
+        (root / "files").symlink_to(ROOT / "files", target_is_directory=True)
         playbook = root / "firewall.yml"
         playbook.write_text(yaml.safe_dump([{
             "hosts": "localhost", "gather_facts": False,
@@ -234,14 +454,22 @@ assert not any(module.match_whitelist_string(pattern, origin) for pattern in pat
                                     env=dict(os.environ, ANSIBLE_FILTER_PLUGINS=str(ROOT / "filter_plugins")),
                                     text=True, capture_output=True, timeout=90)
             assert result.returncode == 0, result.stdout + result.stderr
+        rules = WireGuardManager(config.parent).firewall.owned_rules()
+        masquerades = [line for line in rules["nat"] if "-j MASQUERADE" in line]
+        assert len(masquerades) == 1 and "-s 10.77.0.0/24 " in masquerades[0], masquerades
+        assert len(rules["filter"]) == 2 and all("10.77.0.0/24" in line for line in rules["filter"])
         for executable, chain in (("iptables-save", "ufw-before-input"), ("ip6tables-save", "ufw6-before-input")):
             rules = run_command([executable, "-t", "filter"]).splitlines()
+            assert any(line.startswith(":FORWARD DROP ") for line in rules), executable
             inputs = [line for line in rules if line.startswith(f"-A {chain} ")]
             assert inputs[0] == f"-A {chain} -j wg-private-services", inputs
             drops = [line for line in rules if line.startswith("-A wg-private-services ") and line.endswith(" -j DROP")]
             assert len(drops) == 3, drops
             inputs = [line for line in rules if line.startswith("-A INPUT ")]
             assert all("wireguard-manager:dnsfilter" in line for line in inputs[:6]), inputs
+    run_command([helper, "down"])
+    config.unlink()
+    run_command(["ip", "link", "delete", "wg0"])
     run_command(["ufw", "disable"])
     print("PASS: real Ansible/UFW loads IPv4 and IPv6 guards before legacy public allows")
 

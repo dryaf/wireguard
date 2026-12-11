@@ -22,7 +22,7 @@ class HostTrustTests(unittest.TestCase):
         cls.keys, cls.fingerprints, cls.console_lines = [], [], []
         for name in ("previous", "current"):
             path = Path(cls.directory.name) / name
-            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "root@fixture with spaces",
+            subprocess.run(["ssh-keygen", "-q", "-t", "rsa", "-N", "", "-C", "root@fixture with spaces",
                             "-f", str(path)], check=True, capture_output=True)
             cls.keys.append(" ".join(path.with_suffix(".pub").read_text().split()[:2]))
             line = subprocess.run(["ssh-keygen", "-E", "sha256", "-lf", str(path.with_suffix(".pub"))],
@@ -65,7 +65,7 @@ class HostTrustTests(unittest.TestCase):
 
     def test_wrong_malformed_and_ambiguous_fingerprints_preserve_trust(self):
         answers = [self.fingerprints[0], self.console_lines[0], "", "SHA256:truncated",
-                   self.console_lines[1].replace("(ED25519)", "(RSA)"),
+                   self.console_lines[1].replace("(RSA)", "(ED25519)"),
                    f"{self.console_lines[0]}\n{self.console_lines[1]}",
                    f"{self.console_lines[0]} {self.console_lines[1]}",
                    f"256 {self.fingerprints[0]} comment-{self.fingerprints[1]} (ED25519)"]

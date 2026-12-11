@@ -5,6 +5,7 @@
       - "{{ ansible_facts.python.executable }}"
       - /usr/local/lib/wireguard-manager/wireguard_manager.py
       - initialize-key
+  no_log: true
   register: server_key_initialization
   changed_when: (server_key_initialization.stdout | from_json).changed | default(false)
 
@@ -106,6 +107,8 @@
 
 - name: Check WireGuard server status
   command: wg show wg0
+  environment:
+    WG_HIDE_KEYS: always
   register: wireguard_status
   ignore_errors: true
   changed_when: false

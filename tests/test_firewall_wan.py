@@ -27,6 +27,8 @@ class RoutingFirewallTests(unittest.TestCase):
             if isinstance(self.route, Exception):
                 raise self.route
             return self.route
+        if argv == ["ip", "-j", "-4", "address", "show", "dev", "wg0"]:
+            return '[{"addr_info":[{"family":"inet","local":"10.99.0.1","prefixlen":24}]}]'
         if argv[0] == "iptables-save":
             return "\n".join(self.rules[argv[-1]])
         if argv[0] == "iptables-restore":
@@ -83,7 +85,7 @@ class RoutingFirewallTests(unittest.TestCase):
         self.route = OperationError("No route")
         config = f"PostUp = {HELPER} up --dns 1.1.1.1 --wan ens3\nPostDown = {HELPER} down\n"
         self.assertTrue(self.firewall.up(*managed_policy(config)))
-        self.assertFalse(any(command[0] == "ip" for command in self.commands))
+        self.assertFalse(any("route" in command for command in self.commands))
         self.assertIn("-o ens3", "\n".join(self.rules["nat"]))
 
 

@@ -8,24 +8,22 @@
     - name: Validate client name
       import_tasks: tasks/validate_client_name.yml
 
-    - name: Install qrencode
-      apt:
-        name: qrencode
-        state: present
-      when: ansible_facts.os_family == "Debian"
+    - name: Validate the local export destination
+      ansible.builtin.assert:
+        that:
+          - (inventory_hostname | wireguard_export_host) == inventory_hostname
 
-    - name: Generate QR code for the client configuration
-      command:
-        argv:
-          - qrencode
-          - -t
-          - ansiutf8
-          - -r
-          - "/etc/wireguard/{{ client_name }}.conf"
-      register: qr_code
-      changed_when: false
+    - name: Install transaction helper
+      ansible.builtin.import_tasks: tasks/install_wireguard_manager.yml
 
-    - name: Display QR code
-      debug:
-        msg: "{{ qr_code.stdout_lines }}"
+    - name: Generate the protected mobile QR image
+      ansible.builtin.command:
+        argv: ["{{ ansible_facts.python.executable }}", /usr/local/lib/wireguard-manager/wireguard_manager.py, qr, "{{ client_name }}"]
+      no_log: true
+      register: client_qr
+      changed_when: (client_qr.stdout | from_json).changed
 
+    - name: Export the mobile QR image
+      ansible.builtin.include_tasks: tasks/export_client.yml
+      vars:
+        export_extension: png

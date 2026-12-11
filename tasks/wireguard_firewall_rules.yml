@@ -5,16 +5,17 @@
       - ansible_version.full is version('2.14', '>=')
       - (ssh_port | wireguard_number(1, 65535)) > 0
       - (wireguard_port | wireguard_number(1, 65535)) > 0
+      - (rosenpass_port | default(9999) | wireguard_number(1, 65535)) not in [53, 1053, 18080, wireguard_port | int]
     fail_msg: "Firewall configuration requires ansible-core >= 2.14 and valid SSH/WireGuard ports."
 
-- name: Enable IPv6 firewalling and VPN forwarding
+- name: Enable IPv6 firewalling and deny unapproved forwarding
   lineinfile:
     path: /etc/default/ufw
     regexp: "{{ item.regexp }}"
     line: "{{ item.line }}"
   loop:
     - {regexp: '^IPV6=', line: 'IPV6=yes'}
-    - {regexp: '^DEFAULT_FORWARD_POLICY=', line: 'DEFAULT_FORWARD_POLICY="ACCEPT"'}
+    - {regexp: '^DEFAULT_FORWARD_POLICY=', line: 'DEFAULT_FORWARD_POLICY="DROP"'}
 
 - name: Allow SSH and WireGuard connections
   community.general.ufw:
@@ -24,6 +25,7 @@
   loop:
     - {port: "{{ ssh_port }}", proto: tcp}
     - {port: "{{ wireguard_port }}", proto: udp}
+    - {port: "{{ rosenpass_port | default(9999) }}", proto: udp}
 
 - name: Allow VPN and loopback access to local services
   community.general.ufw:
@@ -76,6 +78,28 @@
 - name: Reconcile running firewall with the protected on-disk rules
   community.general.ufw:
     state: reloaded
+
+- name: Check for an existing managed WireGuard firewall hook
+  ansible.builtin.stat:
+    path: /usr/local/lib/wireguard-manager/wireguard_firewall.py
+  register: wireguard_existing_hook
+
+- name: Upgrade firewall rules on an existing VPN
+  when: wireguard_existing_hook.stat.isreg | default(false)
+  block:
+    - name: Install the subnet-scoped WireGuard firewall hook
+      ansible.builtin.copy:
+        src: files/wireguard_firewall.py
+        dest: /usr/local/lib/wireguard-manager/wireguard_firewall.py
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Refresh managed forwarding and NAT after UFW reload
+      ansible.builtin.command:
+        argv: [/usr/local/lib/wireguard-manager/wireguard_firewall.py, refresh]
+      register: wireguard_rule_refresh
+      changed_when: (wireguard_rule_refresh.stdout | from_json).changed
 
 - name: Check for the optional DNS filter installation
   ansible.builtin.stat:

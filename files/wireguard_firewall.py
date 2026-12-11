@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 from contextlib import contextmanager
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -85,11 +86,18 @@ class WireGuardFirewall:
                 "Existing firewall rules were retained."
             ) from error
 
+    def vpn_address(self):
+        interfaces = json.loads(self.run(["ip", "-j", "-4", "address", "show", "dev", "wg0"]))
+        addresses = [addr for interface in interfaces for addr in interface["addr_info"] if addr["family"] == "inet"]
+        if len(addresses) != 1:
+            raise OperationError("wg0 must have exactly one IPv4 address")
+        return ipaddress.IPv4Interface(f"{addresses[0]['local']}/{addresses[0]['prefixlen']}")
+
     @contextmanager
-    def locked(self):
+    def locked(self, lock_name=".firewall.lock"):
         # This is deliberately separate from .management.lock: wg-quick invokes
         # the hooks while the parent apply process holds the management lock.
-        fd = os.open(self.directory / ".firewall.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = os.open(self.directory / lock_name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             deadline = time.monotonic() + 25
             while True:
@@ -143,6 +151,20 @@ class WireGuardFirewall:
         with self.locked():
             return self.clear()
 
+    def refresh(self):
+        config = self.directory / "wg0.conf"
+        if not config.exists():
+            return False
+        # Serialize reading the selected DNS policy with apply and rollback.
+        with self.locked(".management.lock"):
+            if not config.exists() or not Path("/sys/class/net/wg0").exists():
+                return False
+            text = config.read_text()
+            if HELPER not in text:
+                return False
+            policy = managed_policy(text)
+            return self.up(*policy) if policy else False
+
     def check(self):
         """Exercise hook permissions without adding or deleting firewall rules."""
         self.wan_interface("auto")
@@ -193,13 +215,17 @@ class WireGuardFirewall:
         dns_port = wireguard_number(dns_port, 1, 65535)
         # Resolve before touching DNS guards or removing any existing rules.
         wan = self.wan_interface(wan)
+        subnet = self.vpn_address().network
         if dns_port == DNS_PORT:
             self.protect_dns()
         comment = f"-m comment --comment {TAG}"
         wanted = {
-            "filter": [f"-A FORWARD -i wg0 {comment} -j ACCEPT"],
+            "filter": [
+                f"-A FORWARD -s {subnet} -i wg0 -o {wan} {comment} -j ACCEPT",
+                f"-A FORWARD -d {subnet} -i {wan} -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED {comment} -j ACCEPT",
+            ],
             "nat": [
-                f"-A POSTROUTING -o {wan} {comment} -j MASQUERADE",
+                f"-A POSTROUTING -s {subnet} -o {wan} {comment} -j MASQUERADE",
                 *[f"-A PREROUTING -i wg0 -p {protocol} -m {protocol} --dport 53 {comment} -j DNAT --to-destination {dns}:{dns_port}" for protocol in ("udp", "tcp")],
             ],
         }
@@ -230,6 +256,7 @@ if __name__ == "__main__":
     up.add_argument("--dns-port", type=int, default=53)
     commands.add_parser("down")
     commands.add_parser("check")
+    commands.add_parser("refresh")
     commands.add_parser("protect-dns")
     commands.add_parser("unprotect-dns")
     args = parser.parse_args()

@@ -13,7 +13,7 @@ containers, including tests, dependency resolution and vulnerability checks.
 For rootless execution with matching host-file ownership, use Podman. Docker
 deployment commands assume its default UID mapping, without `userns-remap`.
 
-The controller currently uses Python 3.14.10 and ansible-core 2.21.5. The recommended
+The controller currently uses Python 3.14.11 and ansible-core 2.21.5. The recommended
 managed host is Debian 13 with its packaged Python 3.13; for other versions consult
 the [Ansible support matrix](https://docs.ansible.com/projects/ansible/latest/reference_appendices/release_and_maintenance.html).
 The server playbooks use Debian/Ubuntu packages and systemd. WireGuard and the
@@ -40,14 +40,14 @@ containing only that key. Private key files and your home directory are not moun
 into the container. Remove `ansible_ssh_private_key_file` / `ansible_private_key_file`
 entries from older inventories; authentication now uses the agent.
 
-Verify the server's ED25519 host-key fingerprint through its console or your hosting
+Verify the server's RSA host-key fingerprint through its console or your hosting
 provider, then run:
 
 ```shell
 make trust-host
 ```
 
-Paste that independently obtained `SHA256:...` fingerprint or the complete ED25519
+Paste that independently obtained `SHA256:...` fingerprint or the complete RSA
 `ssh-keygen -lf` output line when prompted. The fingerprint field is compared exactly;
 malformed or ambiguous input and mismatches leave existing trust unchanged.
 Verified keys are saved in `.container/known_hosts`,
@@ -143,9 +143,11 @@ the systemd journal, including on servers without `/var/log/auth.log`.
 
 The optional installer supports amd64 and arm64 Debian/Ubuntu servers. It installs
 Podman and builds dnsfilter at commit `0af7f225b892b32444d9497f581ddcf237c67306`.
-The source archive is checked against its SHA-256 before extraction. The Go builder
-and Distroless runtime are pinned by digest in `Dockerfile`; the build verifies the
-upstream `go.mod`/`go.sum` and runs its tests. No Go toolchain runs directly on the host.
+The source archive is checked against its SHA-256 before extraction. The Go 1.27.5 builder
+and Distroless runtime are pinned by digest in `Dockerfile`. The build updates the pinned
+source's indirect dependencies to `x/net` v0.65.0 and `x/sys` v0.51.0 with explicit
+module checksums. It verifies the downloads, runs upstream tests offline and checks
+that the resulting module files stay unchanged. No Go toolchain runs directly on the host.
 The server build context contains only this pinned recipe.
 The build is capped at 1 GiB of memory; allow additional RAM for the OS and disk
 space for the Go builder image and build cache.
@@ -363,7 +365,7 @@ To add, remove, list, or generate QR codes for VPN clients, use the following co
 ```shell
 make vpn-client-add
 ```
-The command will prompt you to enter the client name. New names must contain 1-15
+The command will prompt you to enter the client name and protection mode. New names must contain 1-15
 letters, digits or `_.+=-` and start with a letter or digit. `wg0` is reserved for
 the server. Existing safe names, including longer names and names such as `sal.mac`,
 remain usable for removal, QR codes and repeat exports. Paths and shell syntax are rejected.
@@ -371,13 +373,30 @@ The ZIP is saved to `clients/<inventory-host>/<client-name>.zip` with mode `0600
 Its local directories use mode `0700`; this directory is excluded from Git.
 Inventory aliases must be single safe directory names. IPv6 server endpoints are
 written with the brackets required by WireGuard. Each inventory server produces its
-own archive and QR code.
+own archive. Mobile archives include a private PNG. See the [enrollment and migration instructions](../README.md#enroll-a-device).
 `CLIENT_NAME=phone make vpn-client-add` supplies a name without a prompt.
 Addresses are allocated from the IPv4 subnet configured on `wg0`. Removed clients'
 addresses can be reused; a full subnet causes an error before any keys or peers are created.
 
-If activation or export fails, repeat the add command with the same name. It reuses
-the saved key and address, reconciles the running server, and recreates the archive.
+If activation or export fails, repeat the add command with the same name and mode, omitting `rotate_psk`.
+For an enrolled static peer this applies the PSK committed in `wg0.conf` and recreates the archive.
+Check `static_psk_mismatches` in the audit before and after recovery. A mismatch alone leaves
+the peer connected and does not set the audit's `changed` flag.
+When the server block is absent or its PSK is missing, invalid or zero, enrollment generates a fresh static PSK and keeps
+the saved WireGuard identity and address. Only an exact retry of an unfinished enrollment
+can reuse its staged PSK. A private `.enroll-*` file records the profile digest until the
+server block is committed. Removal and audit revocation clear the corresponding file.
+
+An unmarked legacy peer with an existing shared key must be removed before switching to
+Rosenpass. Use an independent management connection, then follow the
+[migration instructions](../README.md#audit-revoke-and-rotate). For an established Rosenpass
+client, a missing `client.toml` can be reconstructed from the matching `PostUp` and
+`PreDown` rules in the saved profile. This preserves the pinned address even if DNS
+has changed. Older migrations of profiles with a lowercase `[peer]` header could
+omit both rules. Repeat enrollment to recover those rules from the managed
+`client.toml`, then install the refreshed profile. Restore the backup if a keypair
+is incomplete or the routes disagree.
+
 The peer is activated before the archive is downloaded. If a managed peer exists
 but its private profile is missing, restore the profile or remove the client first;
 the command will not silently replace its key.
@@ -401,20 +420,20 @@ Removal reconciles the running peer configuration even when a previous attempt a
 removed the on-disk entry. Recovery files are deleted only after this succeeds, or
 after the helper confirms that `wg0` is stopped. Repeat the same command after an interruption.
 If the private profile is missing, the managed peer still supplies its public key.
-A pending `.remove-<name>.json` preserves that identity until revocation completes;
-an unmanaged duplicate peer makes removal fail explicitly instead of leaving access
-active after reporting success.
+A pending `.remove-<name>.json` preserves that identity until revocation completes.
+An unmanaged duplicate peer causes removal to fail. If the profile, managed block
+and pending record are all absent, removal has no effect on live peers.
 
 ### List All Clients
 ```shell
 make vpn-client-list
 ```
 
-### Display Client's QR Code
+### Export a mobile QR image
 ```shell
 make vpn-client-qrcode
 ```
-You will be asked to enter the client name whose QR code you want to display.
+You will be asked to enter the client name to export as a private PNG under `clients/<inventory-host>/`. This requires a static-PSK profile.
 
 For further help and a list of all available commands, run `make help`.
 
@@ -449,7 +468,10 @@ make firewall-test
 make integration-test
 ```
 
-`firewall-test` exercises real Netfilter rollback after a partial rule update and
+`firewall-test` generates a mobile bundle with real WireGuard keys, decodes its
+PNG with ZBar and compares the payload byte for byte with the profile before
+and after rotation. The fixture simulates the server interface for this check.
+It also exercises real Netfilter rollback after a partial rule update and
 SIGKILL of a hook process, with a simulated WireGuard service lifecycle. It also runs
 Fail2Ban, the installed unattended-upgrades matcher, and the actual Ansible/UFW tasks
 for IPv4 and IPv6. `integration-test` additionally requires the host WireGuard kernel
@@ -463,6 +485,13 @@ Host AppArmor executable profiles can block native WireGuard tests under rootles
 Podman; the test fails explicitly in that case. Run it on a compatible disposable
 Linux test host. A production release still requires staging checks for SSH access,
 a client handshake, DNS/NAT traffic, reboot persistence and recovery after failure.
+
+For mobile acceptance, enroll a separate disposable client for each device.
+On iOS and Android, import the extracted `.conf` and confirm a handshake and DNS
+resolution over cellular data. Remove the test tunnel from the app, rotate the
+test PSK, and scan the updated PNG from a private screen. Confirm the new tunnel
+can pass traffic and the server shows a recent handshake. Revoke the test peer
+and delete the test exports when finished.
 
 ## Dependency locks and updates
 

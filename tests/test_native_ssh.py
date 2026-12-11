@@ -49,7 +49,8 @@ def run_tests(root):
                             "-C", f"user={user},host=localhost,addr=127.0.0.1")
             options = dict(line.split(" ", 1) for line in effective.splitlines())
             expected = {"passwordauthentication": "no", "authenticationmethods": "publickey",
-                        "permitrootlogin": root_login, "allowusers": user, "maxauthtries": "3",
+                        "permitrootlogin": root_login, "hostkey": "/etc/ssh/ssh_host_rsa_key", "hostkeyalgorithms": "rsa-sha2-512,rsa-sha2-256",
+                        "allowusers": user, "maxauthtries": "3",
                         "clientalivecountmax": "5", "compression": "no", "allowagentforwarding": "no"}
             for key, value in expected.items():
                 assert options[key] == value, (user, key, options[key], value)
@@ -59,7 +60,7 @@ def run_tests(root):
         # isolated fixture, which has no external network or host mounts.
         run("useradd", "--no-create-home", "--shell", "/bin/sh", "--password", "invalid-fixture-hash", "wg-ssh-test")
         for name in ("host", "client"):
-            run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(directory / name))
+            run("ssh-keygen", "-q", "-t", "rsa", "-N", "", "-f", str(directory / name))
         (directory / "authorized_keys").write_text((directory / "client.pub").read_text())
         (directory / "authorized_keys").chmod(0o644)
         (directory / "client.pub").chmod(0o644)

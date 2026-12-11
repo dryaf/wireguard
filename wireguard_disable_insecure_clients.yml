@@ -1,0 +1,48 @@
+---
+- name: Audit or revoke WireGuard peers with missing PSKs
+  hosts: servers
+  become: true
+  gather_facts: true
+  tasks:
+    # Stage the current reader even on legacy servers. Check mode never installs
+    # helpers or writes to the managed configuration, keys, services or interface.
+    - name: Allocate temporary space for the audit helper
+      ansible.builtin.tempfile:
+        state: directory
+      register: audit_stage
+      check_mode: false
+      changed_when: false
+
+    - name: Inspect persisted and running peers under the management lock
+      block:
+        - name: Stage the audit helper
+          ansible.builtin.import_tasks: tasks/install_wireguard_manager.yml
+          check_mode: false
+          changed_when: false
+          vars:
+            wireguard_helper_dir: "{{ audit_stage.path }}"
+
+        - name: Check current PSKs and revoke only when requested
+          ansible.builtin.command:
+            argv: "{{ [ansible_facts.python.executable, audit_stage.path ~ '/wireguard_manager.py', 'audit'] + (['--check'] if ansible_check_mode else []) }}"
+          check_mode: false
+          no_log: true
+          register: wireguard_audit
+          failed_when: false
+          changed_when: wireguard_audit.rc == 0 and (wireguard_audit.stdout | from_json).changed
+
+        - name: Report an incomplete audit using the manager's public error
+          ansible.builtin.fail:
+            msg: "{{ (wireguard_audit.stdout | default('{}', true) | from_json).error | default('WireGuard audit failed. Check the server and retry.') }}"
+          when: wireguard_audit.rc != 0
+
+        - name: List public peer identities and policy findings
+          ansible.builtin.debug:
+            msg: "{{ wireguard_audit.stdout | from_json }}"
+      always:
+        - name: Remove temporary audit tools
+          ansible.builtin.file:
+            path: "{{ audit_stage.path }}"
+            state: absent
+          check_mode: false
+          changed_when: false

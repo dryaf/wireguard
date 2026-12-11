@@ -6,7 +6,23 @@
     wireguard_mtu: 1280
     client_name: "{{ lookup('env', 'CLIENT_NAME') }}"
     wireguard_allow_legacy_names: true
+  vars_prompt:
+    - name: pqc_mode
+      prompt: |-
+        Choose protection for this client
+          1) rosenpass (dynamic post-quantum PSK for Linux, desktop or router)
+          2) psk (unique static 256-bit PSK for iOS or Android)
+        Enter rosenpass or psk
+      private: false
+
   tasks:
+    - name: Require an explicit protection mode
+      ansible.builtin.assert:
+        that:
+          - pqc_mode | default('') in ['rosenpass', 'psk', '1', '2']
+          - not (rotate_psk | default(false) | bool) or pqc_mode in ['psk', '2']
+        fail_msg: Choose rosenpass or psk. Only static PSKs can be rotated with rotate_psk.
+
     - name: Validate local export destination before changing the server
       ansible.builtin.assert:
         that:
@@ -17,6 +33,19 @@
 
     - name: Install transaction helper
       import_tasks: tasks/install_wireguard_manager.yml
+
+    - name: Install safe WireGuard reload
+      ansible.builtin.import_tasks: tasks/install_wireguard_reload.yml
+
+    - name: Provision Rosenpass for dynamic peers
+      ansible.builtin.include_tasks: tasks/install_rosenpass.yml
+      when: pqc_mode in ['rosenpass', '1']
+
+    - name: Ensure qrencode is available for mobile exports
+      ansible.builtin.apt:
+        name: qrencode
+        state: present
+      when: pqc_mode in ['psk', '2']
 
     - name: Create private profile staging directory
       tempfile:
@@ -42,15 +71,28 @@
 
         - name: Create or resume the client and reconcile the running configuration
           command:
-            argv:
+            argv: "{{ client_add_argv + (['--rotate-psk'] if rotate_psk | default(false) | bool else []) }}"
+          vars:
+            client_add_argv:
               - "{{ ansible_facts.python.executable }}"
               - /usr/local/lib/wireguard-manager/wireguard_manager.py
               - add
               - "{{ client_name }}"
+              - --pqc-mode
+              - "{{ {'1': 'rosenpass', '2': 'psk'}.get(pqc_mode, pqc_mode) }}"
+              - --rosenpass-port
+              - "{{ rosenpass_port | default(9999) | string }}"
               - --profile-template
               - "{{ client_staging.path }}/client.template"
+          no_log: true
           register: client_creation
-          changed_when: (client_creation.stdout | from_json).changed | default(false)
+          failed_when: false
+          changed_when: client_creation.rc == 0 and (client_creation.stdout | from_json).changed
+
+        - name: Report the manager's public enrollment error
+          ansible.builtin.fail:
+            msg: "{{ (client_creation.stdout | default('{}', true) | from_json).error | default('Enrollment failed. Check the server configuration.') }}"
+          when: client_creation.rc != 0
 
       always:
         - name: Remove the completed profile staging files
@@ -58,59 +100,13 @@
             path: "{{ client_staging.path }}"
             state: absent
 
-    - name: Create private local archive directory
-      file:
-        path: "{{ playbook_dir }}/clients"
-        state: directory
-        mode: '0700'
-      delegate_to: localhost
-      become: false
-      run_once: true
+    - name: Export the client bundle
+      ansible.builtin.include_tasks: tasks/export_client.yml
+      vars:
+        export_extension: zip
 
-    - name: Create private local archive directory for this server
-      file:
-        path: "{{ playbook_dir }}/clients/{{ inventory_hostname }}"
-        state: directory
-        mode: '0700'
-      delegate_to: localhost
-      become: false
-
-    - name: Create the local archive file with private permissions before fetching
-      file:
-        path: "{{ playbook_dir }}/clients/{{ inventory_hostname }}/{{ client_name }}.zip"
-        state: touch
-        mode: '0600'
-        access_time: preserve
-        modification_time: preserve
-      delegate_to: localhost
-      become: false
-
-    - name: Fetch the zipped client configuration
-      fetch:
-        src: "/etc/wireguard/{{ client_name }}.zip"
-        dest: "{{ playbook_dir }}/clients/{{ inventory_hostname }}/{{ client_name }}.zip"
-        flat: yes
-
-    - name: Display local archive path
-      debug:
-        msg: "Client archive: {{ playbook_dir }}/clients/{{ inventory_hostname }}/{{ client_name }}.zip"
-
-    - name: Ensure qrencode is installed
-      package:
-        name: qrencode
-        state: present
-
-    - name: Generate QR code
-      command:
-        argv:
-          - qrencode
-          - -t
-          - ansiutf8
-          - -r
-          - "/etc/wireguard/{{ client_name }}.conf"
-      register: qr_code
-      changed_when: false
-
-    - name: Display QR code
-      debug:
-        msg: "{{ qr_code.stdout_lines }}"
+    - name: Export the current mobile QR image alongside the bundle
+      ansible.builtin.include_tasks: tasks/export_client.yml
+      vars:
+        export_extension: png
+      when: pqc_mode in ['psk', '2']

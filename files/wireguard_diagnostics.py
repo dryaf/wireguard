@@ -107,7 +107,7 @@ class Diagnostics:
                     "\n  " + "\n  ".join(found) if found else "No persistent forwarding definitions found",
                     "Definitions are evidence only; file precedence and later services determine the boot value.")
 
-    def firewall(self, hook, wan):
+    def firewall(self, hook, wan, subnet):
         self.probe("iptables backend", ["iptables", "--version"])
         for table, chain in (("filter", "FORWARD"), ("nat", "POSTROUTING"), ("nat", "PREROUTING")):
             self.probe(f"{table}/{chain} rules and counters",
@@ -115,7 +115,7 @@ class Diagnostics:
         self.probe("UFW policy", ["ufw", "status", "verbose"], required=False)
         self.probe("IPv4 filter chains (including return-traffic rules)", ["iptables", "-w", "5", "-S"])
         self.probe("nftables rules (including rules outside iptables)", ["nft", "list", "ruleset"], required=False)
-        if hook:
+        if hook and subnet:
             dns, configured_wan, port = hook
             egress = wan or configured_wan
             if configured_wan == "auto":
@@ -127,8 +127,10 @@ class Diagnostics:
                             "" if wan == configured_wan else "Update the PostUp WAN interface and restore its NAT rule.")
             tag = ["-m", "comment", "--comment", "wireguard-manager:wg0"]
             rules = [
-                ("VPN forwarding rule", "filter", "FORWARD", ["-i", "wg0", *tag, "-j", "ACCEPT"]),
-                ("Internet masquerade rule", "nat", "POSTROUTING", ["-o", egress, *tag, "-j", "MASQUERADE"]),
+                ("VPN forwarding rule", "filter", "FORWARD", ["-s", subnet, "-i", "wg0", "-o", egress, *tag, "-j", "ACCEPT"]),
+                ("VPN return traffic", "filter", "FORWARD",
+                 ["-d", subnet, "-i", egress, "-o", "wg0", "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", *tag, "-j", "ACCEPT"]),
+                ("Internet masquerade rule", "nat", "POSTROUTING", ["-s", subnet, "-o", egress, *tag, "-j", "MASQUERADE"]),
                 *[(f"DNS redirect ({protocol})", "nat", "PREROUTING",
                    ["-i", "wg0", "-p", protocol, "-m", protocol, "--dport", "53", *tag,
                     "-j", "DNAT", "--to-destination", f"{dns}:{port}"]) for protocol in ("udp", "tcp")],
@@ -169,12 +171,14 @@ class Diagnostics:
             flags = re.search(r"wg0:\s+<([^>]+)>", link)
             up = bool(flags and "UP" in flags[1].split(","))
             self.report("PASS" if up else "FAIL", "wg0 administrative state", "UP" if up else "DOWN or unavailable")
+        subnet = None
         if settings.get("address"):
             for address in settings["address"]:
                 for value in address.split(","):
                     try:
                         configured = ipaddress.ip_interface(value.strip())
                         if configured.version == 4 and rc == 0:
+                            subnet = str(configured.network)
                             present = str(configured) in link.split()
                             self.report("PASS" if present else "FAIL", "Configured VPN address",
                                         f"{configured}: {'present' if present else 'missing from wg0'}")
@@ -213,7 +217,7 @@ class Diagnostics:
                 self.probe("WAN reverse path filtering", ["sysctl", f"net/ipv4/conf/{wan}/rp_filter"], required=False)
         except (ValueError, KeyError, IndexError, TypeError):
             self.report("FAIL", "Internet egress", "Could not determine the WAN interface")
-        self.firewall(hook, wan)
+        self.firewall(hook, wan, subnet)
         if hook and hook[2] == 1053:
             self.expect("DNS filter service", ["systemctl", "is-active", "wireguard-dnsfilter"], "active",
                         "Inspect sudo journalctl -b -u wireguard-dnsfilter; also run make dnsfilter-status.")

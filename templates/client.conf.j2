@@ -5,6 +5,8 @@ DNS = {{ wireguard_gateway_ip }}
 MTU = {{ wireguard_mtu | default(1280) | wireguard_number(1280, 65535) }}
 
 [Peer]
+# pqc_mode: $WG_PQC_MODE
+PresharedKey = $WG_CLIENT_PSK
 PublicKey = {{ server_public_key.stdout }}
 # Use ansible_host (public IP from inventory) if available, otherwise fallback to detected default IPv4
 Endpoint = {{ (ansible_host | default((ansible_facts | default({})).get('default_ipv4', {}).get('address', ''))) | wireguard_endpoint_host }}:{{ wireguard_port }}

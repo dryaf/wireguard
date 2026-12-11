@@ -8,6 +8,8 @@
   tasks:
     - name: Check WireGuard server status
       command: wg show wg0
+      environment:
+        WG_HIDE_KEYS: always
       register: wireguard_status
       ignore_errors: true
 
