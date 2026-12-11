@@ -28,10 +28,20 @@ Vendors have announced different transition dates. Microsoft plans to remove Win
 
 WireGuard uses X25519 for key agreement. Someone who records a handshake and encrypted traffic today could later recover the session keys if they can solve its elliptic-curve exchanges. This deployment also requires an independent secret in WireGuard’s handshake key derivation, which protects the keys used by ChaCha20-Poly1305. [WireGuard protocol](https://www.wireguard.com/protocol/).
 
-| Client mode | How recorded traffic is protected |
-| --- | --- |
-| `rosenpass` | Rosenpass 0.2.3 combines static Classic McEliece with ephemeral Kyber-512, the predecessor of ML-KEM. It negotiates fresh PSKs roughly every two minutes and installs them through `wg set`. Erasure of ephemeral secrets provides post-quantum forward secrecy under the protocol’s assumptions. Each end starts with a different random PSK, so the first successful tunnel handshake requires a completed exchange. [Rosenpass protocol](https://rosenpass.eu/whitepaper.pdf) |
-| `psk` | Each mobile client gets its own random 256-bit secret from `wg genpsk`. Recovering the X25519 exchanges alone leaves this secret missing. Later disclosure of the static PSK, together with a break of the recorded exchanges, exposes traffic captured during that PSK’s lifetime. Rotation limits future use of an exposed key. [WireGuard protocol](https://www.wireguard.com/protocol/) |
+### Static PSK or Rosenpass?
+
+| Feature | Static PSK (`psk`) | Rosenpass (`rosenpass`) |
+| --- | --- | --- |
+| Everyday VPN controls | Use the [desktop VPN app](#desktop-app-compatibility) or mobile WireGuard app | Keep Rosenpass running alongside WireGuard |
+| Additional symmetric protection | Unique random 256-bit PSK per device from `wg genpsk` | Fresh PSKs negotiated with a post-quantum key exchange |
+| Protection against “harvest now, decrypt later” | Breaking X25519 alone still leaves the attacker without the PSK | The attacker must also recover the secret from each Rosenpass exchange |
+| Post-quantum forward secrecy | No. A later PSK leak plus a break of X25519 can expose recordings from that PSK’s lifetime | Yes, assuming ephemeral secrets are erased and the exchange remains secure |
+| PSK renewal | Rotate manually and import the updated profile | Automatic, roughly every two minutes |
+| Additional software | None beyond a WireGuard client | Rosenpass on both endpoints |
+| Additional server port | None | UDP `9999` by default |
+| Maintenance | Distribute a new profile after each rotation | Maintain the exchange service and endpoint routing on the client |
+
+Rosenpass 0.2.3 combines static Classic McEliece with ephemeral Kyber-512, the predecessor of ML-KEM. It installs negotiated PSKs through `wg set`. See the [Rosenpass protocol](https://rosenpass.eu/whitepaper.pdf) and [WireGuard handshake](https://www.wireguard.com/protocol/).
 
 ## 1. Prepare your computer
 
@@ -208,6 +218,20 @@ Run `reboot` once **from the provider console**. After the VPS comes back, repea
 the SSH and service checks above to verify that everything starts automatically.
 
 ## 6. Connect your phone or laptop
+
+### Desktop app compatibility
+
+Choose `psk` if you want to connect and disconnect entirely through a desktop app after setup. Choose `rosenpass` for [post-quantum forward secrecy](#static-psk-or-rosenpass) on a Linux desktop or router that can run the exchange service.
+
+| Desktop app | Static PSK | Rosenpass with this project’s bundle |
+| --- | --- | --- |
+| Linux · GNOME Settings / NetworkManager | Use the VPN toggle. For manual setup, open **WireGuard → Peers → + → Pre-shared key**. | GNOME alone cannot run the exchange. Use the [Linux setup below](#enroll-a-device) with `wg-quick` and Rosenpass. |
+| Windows · WireGuard | Import the extracted `.conf` and use **Activate** or **Deactivate**. | No built-in exchange. [Windows tunnel scripts](https://github.com/WireGuard/wireguard-windows/blob/master/docs/adminregistry.md) would need Windows routing commands in place of Linux `ip rule`. |
+| macOS · WireGuard | Import the extracted `.conf` and use the app’s VPN controls. | No built-in exchange. The [macOS importer](https://github.com/WireGuard/wireguard-apple/blob/master/Sources/Shared/Model/TunnelConfiguration%2BWgQuickConfig.swift) rejects the generated `PostUp` and `PreDown` hooks. |
+
+**Why importing only the Rosenpass `.conf` fails.** The server and client start with different PSKs. Rosenpass must negotiate a shared key and install it on both ends before WireGuard can connect. This project provides no Windows or macOS integration for that step.
+
+Switching an existing Rosenpass peer to `psk` requires [removal and fresh enrollment](#audit-revoke-and-rotate). Removal immediately disconnects the device and deletes its saved server-side profile.
 
 ### Enroll a device
 
