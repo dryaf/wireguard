@@ -170,8 +170,7 @@ class DNSFilterTests(unittest.TestCase):
     def test_real_ansible_policy_updates_preserve_data_without_deprecation_warnings(self):
         # Plain Python dicts do not reproduce Ansible's lazy container wrappers.
         # Load saved YAML through slurp/set_fact, then execute the actual task.
-        install = yaml.safe_load((ROOT / 'tasks/install_dnsfilter.yml').read_text())
-        transaction = next(task['block'] for task in install if 'block' in task)
+        transaction = yaml.safe_load((ROOT / 'roles/dnsfilter/tasks/policy.yml').read_text())
         prepare = next(task for task in transaction if task['name'] == 'Prepare the requested flag without changing other DNS settings')
         policy = yaml.safe_load(templates().get_template('dnsfilter.yml.j2').render(wireguard_address='10.44.8.1/22'))
         policy.pop('resolver_anti_ads')

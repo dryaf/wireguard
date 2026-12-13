@@ -247,7 +247,10 @@ class ContainerLauncherTests(unittest.TestCase):
             agent_path = str(self.root / 'agent')
             agent.bind(agent_path)
             self.environment.update(SSH_AUTH_SOCK=agent_path, CLIENT_NAME='unrelated', DNSFILTER='no')
-            commands = ('vpn-check', 'vpn-debug', 'dnsfilter-admin-setup', 'dnsfilter-status', 'dnsfilter-logs', 'dnsfilter-monitor', *container_cli.DNSFILTER_RELEASES, *container_cli.DNSFILTER_CHANGES)
+            commands = ('vpn-check', 'vpn-debug', 'dnsfilter-admin-setup', 'dnsfilter-status', 'dnsfilter-logs',
+                        'dnsfilter-monitor', 'dnsfilter-update-resolvers', 'dnsfilter-rollback-resolvers',
+                        'dnsfilter-renewal-setup', 'dnsfilter-renew', 'dnsfilter-renewal-disable',
+                        *container_cli.DNSFILTER_RELEASES, *container_cli.DNSFILTER_CHANGES)
             for command in commands:
                 with self.subTest(command=command):
                     args = json.loads(self.invoke(command).stdout)
@@ -260,6 +263,26 @@ class ContainerLauncherTests(unittest.TestCase):
                     self.assertNotIn('DNSFILTER', args)
                     self.assertNotIn('CLIENT_NAME', args)
                     self.assertEqual(args[-1], command)
+
+    def test_backup_launcher_limits_mounts_and_verifies_offline(self):
+        import shutil
+        (self.root / "scripts").mkdir()
+        shutil.copy2(ROOT / "scripts/container", self.root / "scripts/container")
+        (self.root / "inventory.ini").write_text("[servers]\n")
+        (self.root / "known_hosts").write_text("fixture")
+        with socket.socket(socket.AF_UNIX) as agent:
+            agent.bind(str(self.root / "agent"))
+            self.environment.update(SSH_AUTH_SOCK=str(self.root / "agent"))
+            for command in ("server-backup", "server-restore", "server-backup-verify"):
+                args = json.loads(subprocess.check_output([self.root / "scripts/container", command],
+                                                          env=self.environment, text=True))
+                mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
+                mode = "" if command == "server-backup" else ",readonly"
+                self.assertEqual(mounts[-1], f"type=bind,src={self.root}/backups,dst=/workspace/backups{mode}")
+                if command == "server-backup-verify":
+                    self.assertIn("--network=none", args)
+                    self.assertEqual(len(mounts), 1)
+                    self.assertNotIn("--env", args)
 
     def test_native_fixture_is_rootless_isolated_and_cleaned_up_on_failure(self):
         log = self.root / "engine-calls.jsonl"

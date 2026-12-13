@@ -16,8 +16,10 @@
     mode: '0700'
   loop:
     - {src: 'filter_plugins/wireguard.py', dest: 'wireguard.py'}
-    - {src: 'files/wireguard_manager.py', dest: 'wireguard_manager.py'}
     - {src: 'files/wireguard_firewall.py', dest: 'wireguard_firewall.py'}
     - {src: 'files/wireguard_policy.py', dest: 'wireguard_policy.py'}
+    - {src: 'files/wireguard_config.py', dest: 'wireguard_config.py'}
+    - {src: 'files/wireguard_export.py', dest: 'wireguard_export.py'}
     - {src: 'files/wireguard_rosenpass.py', dest: 'wireguard_rosenpass.py'}
     - {src: 'files/wireguard_update_only.py', dest: 'wireguard_update_only.py'}
+    - {src: 'files/wireguard_manager.py', dest: 'wireguard_manager.py'}

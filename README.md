@@ -338,7 +338,10 @@ With dnsfilter enabled, the server also rejects forwarded VPN traffic on TCP and
 UDP 853 and on TCP and UDP 443 to 22 known resolver IPv4 addresses. The server
 can still query Cloudflare and AdGuard. Other HTTPS destinations remain available.
 On an existing filtered VPN, run `make vpn-firewall-setup` to install these rules
-and `make vpn-check` to verify them. See [encrypted DNS restrictions](docs/OPERATIONS.md#encrypted-dns-restrictions)
+and `make vpn-check` to verify them. Full mode also blocks known resolver
+hostnames using HaGeZi’s encrypted DNS list and nine exact DNS rules. Run
+`make dnsfilter-update-resolvers` once on an existing full deployment. See
+[encrypted DNS restrictions](docs/OPERATIONS.md#encrypted-dns-restrictions)
 for coverage and testing.
 
 Disable browser Secure DNS and device Private DNS if all queries should use the
@@ -364,6 +367,13 @@ Run these **on your computer, in the project directory**:
 | Check forwarding, routing, firewall/NAT and DNS after reboot/upgrade | `make vpn-check` |
 | Follow logs; exit with Ctrl+C | `make vpn-monitor` |
 | Configure VPN-only HTTPS administration | `make dnsfilter-admin-setup` |
+| Enable automatic HTTPS renewal via INWX | `make dnsfilter-renewal-setup` |
+| Check for renewal now or disable automation | `make dnsfilter-renew` or `make dnsfilter-renewal-disable` |
+| Refresh or roll back the encrypted DNS list | `make dnsfilter-update-resolvers` or `make dnsfilter-rollback-resolvers` |
+| Save encrypted gateway state off the VPS | `make server-backup` |
+| Authenticate and inspect a backup offline | `make server-backup-verify` |
+| Recover on a fresh gateway | `make server-restore` |
+| Rehearse interrupted recovery on local fixtures | `make recovery-test` |
 | Compare installed DNS with the project pin | `make dnsfilter-check-update` |
 | Upgrade only the DNS filter | `make dnsfilter-upgrade` |
 | Restore the previous DNS image, unit and SQLite snapshot | `make dnsfilter-rollback` |
@@ -374,6 +384,14 @@ Run these **on your computer, in the project directory**:
 | Check automatic updates | `make check-auto-upgrades` |
 | Audit Python dependencies | `make audit` |
 | Scan Python locks and built containers with OSV | `make osv-scan` |
+
+Run `make server-backup` after enrollment, revocation and major policy changes.
+Keep a copy of the encrypted `backups/*.wgbackup` file off the workstation and
+store the passphrase separately. Read [Gateway backup and recovery](docs/OPERATIONS.md#gateway-backup-and-recovery)
+before restoring. An old backup can reauthorize revoked peers.
+If recovery stops, fix the reported error and repeat `make server-restore` on
+the same replacement with the same archive. The gateway records the unfinished
+step and preserves files it already installed.
 
 If clients lose Internet access after a kernel upgrade or reboot, run
 `make vpn-check` with a client connected and generating traffic. It checks every
@@ -397,7 +415,9 @@ For the **HTTPS admin dashboard**, point a DNS hostname to the VPN gateway and
 enroll your administrator device. Run `make dnsfilter-admin-setup` from an
 interactive terminal. Pick the device’s tunnel IP, choose an existing certificate
 or complete a Certbot DNS challenge, and set a password. Manual DNS challenges
-require manual renewal. See [Enable HTTPS administration](docs/OPERATIONS.md#enable-https-administration)
+require manual renewal. For a zone managed by INWX, run
+`make dnsfilter-renewal-setup` after HTTPS works. The gateway will need DNS API
+credentials. See [Enable HTTPS administration](docs/OPERATIONS.md#enable-https-administration)
 for certificate paths, renewal and revocation. Administration includes per-device
 policies, scheduled rules, diagnostics and exception requests.
 

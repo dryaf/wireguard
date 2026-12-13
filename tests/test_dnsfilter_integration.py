@@ -245,12 +245,38 @@ def check_full_service():
                             response.read()
                 command('-checkPolicy')
                 command('-admin', 'profiles')
+                from dnsfilter_resolvers import synchronize
+                (root / 'resolvers.txt').write_text('resolver.example.test\n')
+
+                def local_admin(*args):
+                    if args[0] == 'add':
+                        args = (*args[:-1], 'file:resolvers.txt')
+                    return json.loads(command('-admin', *args))
+
+                row = synchronize('ensure', local_admin, lambda: None)
+                assert row['enabled']
+                assert synchronize('ensure', local_admin, lambda: None) == row
+                with (root / 'resolvers.txt').open('a') as extra:
+                    extra.write('another-resolver.example.test\n')
+                updated = synchronize('refresh', local_admin, lambda: None)
+                assert updated['previous'] == row['revision']
+                assert synchronize('rollback', local_admin, lambda: None)['revision'] == row['revision']
+                from server_state import snapshot
+                snapshot(root / 'dnsfilter.db', root / 'online.db')
+                for transport in ('udp', 'tcp'):
+                    for domain in ('cloudflare-dns.com', 'resolver.example.test'):
+                        assert query(domain, transport)[0] == 3
             finally:
                 process.terminate()
                 process.wait(timeout=10)
         command('-backupDatabase', str(root / 'snapshot.db'))
         command('-restoreDatabase', str(root / 'snapshot.db'))
         assert json.loads(command('-offline', '-admin', 'statistics'))
+        # Verify that the independent gateway snapshot is usable by the real service.
+        command('-restoreDatabase', str(root / 'online.db'))
+        restored = json.loads(command('-offline', '-admin', 'list'))
+        assert any(item['name'] == row['name'] and item['revision'] == row['revision']
+                   and item['enabled'] for item in restored)
         assert not json.loads(command('-offline', '-admin', 'observations'))
         print('PASS: hybrid DNS, personal page, HTTPS administrator isolation, profiles and SQLite recovery')
 

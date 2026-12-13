@@ -361,6 +361,7 @@ cryptography==51.0.1 \
     --hash=sha256:fe98363c62de07fa9ac1644432df4981eeefede15d14284b75dd365493b0a4dd
     # via
     #   -c locks/requirements.lock
+    #   -r requirements.in
     #   ansible-core
 cyclonedx-python-lib==11.14.0 \
     --hash=sha256:c0ead422aba6888b749fa167e05fb08914d08eca54e68790099efd68637263f6 \

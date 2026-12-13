@@ -10,7 +10,10 @@ import subprocess
 import sys
 import tempfile
 
+from gateway import gateway_command, select_server
+
 ADMIN = "/etc/wireguard-dnsfilter/admin"
+ADMIN_HASH = re.compile(r"\$argon2id\$v=19\$m=65536,t=3,p=1\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}")
 
 
 def hostname(value):
@@ -20,6 +23,13 @@ def hostname(value):
             or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)):
         raise ValueError("Enter a DNS hostname without a scheme, port or path")
     return name
+
+
+def admin_hostname(admin):
+    match = re.fullmatch(r"https://([^:/]+):18443", admin.get("origin", ""))
+    if not match or not admin.get("enabled"):
+        raise ValueError("Enable HTTPS administration first with make dnsfilter-admin-setup")
+    return hostname(match[1])
 
 
 def choose_peer(output, default):
@@ -50,6 +60,8 @@ def certificate(remote, domain):
             options[kind] = cert
     if options:
         default = next(iter(options))
+        if "installed" in options and remote("test", "-s", "/etc/wireguard-dnsfilter/renewal/inwx.json", check=False).returncode == 0:
+            default = "installed"
         print("Existing certificate sources — " + ", ".join(options))
         choice = input(f"Certificate source or 'issue' for a manual DNS challenge [{default}]: ").strip() or default
         if choice in options:
@@ -102,7 +114,7 @@ def password_hash(remote, can_keep):
     # No PTY, environment variables, command line arguments or Ansible password facts.
     hashed = remote("podman", "exec", "-i", "wireguard-dnsfilter", "/dns-filter", "-hashPassword",
                     data=password + "\n").stdout.strip()
-    if not re.fullmatch(r"\$argon2id\$v=19\$m=65536,t=3,p=1\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}", hashed):
+    if not ADMIN_HASH.fullmatch(hashed):
         raise ValueError("The installed DNS filter returned an unexpected password hash")
     return hashed
 
@@ -110,11 +122,8 @@ def password_hash(remote, can_keep):
 def configure(servers, ssh_command, inventory):
     if not sys.stdin.isatty():
         raise ValueError("Run make dnsfilter-admin-setup from an interactive terminal")
-    by_name = {s[0]: s for s in servers}
-    name = next(iter(by_name)) if len(by_name) == 1 else input(f"Server ({', '.join(by_name)}): ").strip()
-    if name not in by_name or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
-        raise ValueError("Select a single inventory server")
-    server = by_name[name]
+    server = select_server(servers)
+    name = server[0]
     _, host, _, variables = server
     ssh = ssh_command(server)
     sudo = [] if variables["ansible_user"] == "root" else ["sudo", "-n", "--"]
@@ -147,3 +156,40 @@ def configure(servers, ssh_command, inventory):
         subprocess.run(["ansible-playbook", "-i", inventory, "wireguard_dnsfilter.yml",
                         "--limit", name, "--extra-vars", f"@{path}"], check=True)
     print(f"Connect from {peer} through WireGuard and open https://{domain}:18443/admin")
+
+
+def install_renewal(name, inventory):
+    subprocess.run(["ansible-playbook", "-i", inventory, "wireguard_renewal.yml",
+                    "--limit", name, "--extra-vars", json.dumps({"renewal_target": name})], check=True)
+
+
+def renewal(command, server, ssh_command, inventory):
+    import yaml
+    helper = "/usr/local/lib/wireguard-manager/dnsfilter_renew.py"
+    if command == "dnsfilter-renewal-disable":
+        if input("Stop the timer and delete stored INWX credentials? [y/N]: ").lower() != "y":
+            raise ValueError("Cancelled")
+        subprocess.run(gateway_command(server, ssh_command, helper, "disable"), check=True)
+        return
+    if command == "dnsfilter-renew":
+        subprocess.run(gateway_command(server, ssh_command, helper, "renew"), check=True)
+        return
+    result = subprocess.run(gateway_command(server, ssh_command, "cat", "/etc/wireguard-dnsfilter/config.yml"),
+                            stdout=subprocess.PIPE, check=True)
+    admin = yaml.safe_load(result.stdout).get("dashboard", {}).get("admin", {})
+    domain = admin_hostname(admin)
+    print(f"Request a new Let's Encrypt certificate for {domain} via INWX and enable automatic renewal.\n"
+          "Use a restricted INWX account. The server stores its credentials in root-only files.\n"
+          "Review https://letsencrypt.org/repository/ before accepting the terms.")
+    if input("Accept the subscriber agreement and proceed? [y/N]: ").lower() != "y":
+        raise ValueError("Cancelled")
+    email = input("ACME contact email: ").strip()
+    user = input("INWX username: ").strip()
+    password = getpass.getpass("INWX password: ")
+    secret = getpass.getpass("INWX TOTP seed if required (Enter skips): ").strip()
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+", email) or not user or not password:
+        raise ValueError("Email, INWX username and password are required")
+    install_renewal(server[0], inventory)
+    settings = dict(hostname=domain, username=user, email=email, password=password, shared_secret=secret)
+    subprocess.run(gateway_command(server, ssh_command, helper, "setup"),
+                   input=json.dumps(settings).encode(), check=True)

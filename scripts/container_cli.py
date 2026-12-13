@@ -8,8 +8,9 @@ import re
 import shlex
 import subprocess
 import sys
-import tempfile
 import time
+
+from gateway import inventory_servers, known_host_name, select_server, ssh_args, update_trust, valid_host
 
 ROOT = Path(__file__).resolve().parents[1]
 INVENTORY = "/run/wireguard/inventory.ini"
@@ -77,19 +78,6 @@ def ask_dnsfilter():
         print("Please answer yes or no.")
 
 
-def valid_host(host):
-    if not re.fullmatch(r"[A-Za-z0-9_.:%-]+", host):
-        return False
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        return len(host) <= 253 and all(
-            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part)
-            for part in host.rstrip(".").split(".")
-        )
-
-
 def init():
     path = Path(INVENTORY)
     if path.stat().st_size:
@@ -104,95 +92,21 @@ def init():
 
 
 def servers():
-    result = run("ansible-inventory", "-i", INVENTORY, "--list", text=True, stdout=subprocess.PIPE)
-    inventory = json.loads(result.stdout)
-    names, visited = set(), set()
-
-    def visit(group):
-        if group in visited:
-            return
-        visited.add(group)
-        data = inventory.get(group, {})
-        names.update(data.get("hosts", []))
-        for child in data.get("children", []):
-            visit(child)
-
-    visit("servers")
-    if not names:
-        raise ValueError("The inventory contains no hosts in the servers group")
-    result = []
-    for name in sorted(names):
-        variables = inventory.get("_meta", {}).get("hostvars", {}).get(name, {})
-        host = str(variables.get("ansible_host", name))
-        port = int(variables.get("ansible_port", 22))
-        if not valid_host(host) or not 1 <= port <= 65535:
-            raise ValueError(f"Invalid SSH endpoint for {name}")
-        result.append((name, host, port, variables))
-    return result
-
-
-def known_host_name(host, port):
-    return host if port == 22 else f"[{host}]:{port}"
-
-
-def fingerprint_from_console(value):
-    """Accept a SHA-256 token or one RSA ssh-keygen fingerprint line."""
-    value = value.strip()
-    fields = value.split()
-    fingerprint = ""
-    if "\n" not in value and "\r" not in value and value.count("SHA256:") == 1:
-        if len(fields) == 1:
-            fingerprint = fields[0]
-        elif len(fields) >= 3 and fields[0].isdigit() and fields[-1] == "(RSA)":
-            # Only the fingerprint field carries trust. Never search the comment
-            # for a matching value or accept several pasted fingerprint records.
-            fingerprint = fields[1]
-    if not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint):
-        raise ValueError("Invalid fingerprint format: paste the SHA256:... value or one full RSA "
-                         "fingerprint line from the server console; known_hosts was not changed")
-    return fingerprint
+    return inventory_servers(INVENTORY, run)
 
 
 def update_known_hosts(trust):
-    # ssh-keygen replaces files by renaming. Work on a temporary copy because
-    # the persistent known_hosts file is an individual bind mount.
-    with tempfile.TemporaryDirectory() as temporary:
-        destination = Path(temporary) / "known_hosts"
-        destination.write_bytes(KNOWN_HOSTS.read_bytes())
-        for name, host, port, _ in servers():
-            keys = ""
-            if trust:
-                keys = run("ssh-keyscan", "-T", "10", "-p", str(port), "-t", "rsa", host,
-                           text=True, stdout=subprocess.PIPE).stdout
-                if not keys.strip():
-                    raise ValueError(f"No RSA host key received from {name}")
-                candidate = Path(temporary) / "candidate"
-                candidate.write_text(keys)
-                fingerprints = run("ssh-keygen", "-E", "sha256", "-lf", str(candidate), text=True, stdout=subprocess.PIPE).stdout
-                print(f"{name} ({host}:{port}):\n{fingerprints}", end="")
-                expected = fingerprint_from_console(input(
-                    "Paste the fingerprint from the server console/provider (SHA256:... or full RSA line): "))
-                actual = {line.split()[1] for line in fingerprints.splitlines()}
-                if actual != {expected}:
-                    raise ValueError("Fingerprint mismatch; known_hosts was not changed")
-            run("ssh-keygen", "-f", str(destination), "-R", known_host_name(host, port))
-            if trust:
-                with destination.open("a") as output:
-                    output.write("\n" + keys)
-        KNOWN_HOSTS.write_bytes(destination.read_bytes())
+    update_trust(trust, KNOWN_HOSTS, servers, run)
 
 
 def monitor(dnsfilter_only=False, follow=True):
-    name, host, port, variables = servers()[0]
-    user = str(variables.get("ansible_user", ""))
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", user):
-        raise ValueError(f"Set a valid ansible_user for {name}")
+    server = servers()[0]
+    name, host, port, variables = server
+    args = ssh_command(server)
+    user = variables["ansible_user"]
     print(f"{'Following logs for' if follow else 'Recent logs for'} {name} ({host}:{port})", flush=True)
-    args = ["ssh", "-o", "HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "Compression=no", "-o", "ForwardAgent=no", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={KNOWN_HOSTS}",
-            "-p", str(port), "-l", user]
     if sys.stdin.isatty():
         args.append("-t")
-    args.extend(shlex.split(str(variables.get("ansible_ssh_common_args", ""))))
     journal = ["journalctl", "--no-pager", "--output=short-iso", "--lines=100"]
     if follow:
         journal.append("--follow")
@@ -208,16 +122,7 @@ def monitor(dnsfilter_only=False, follow=True):
 
 
 def ssh_command(server):
-    name, host, port, variables = server
-    user = str(variables.get("ansible_user", ""))
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", user):
-        raise ValueError(f"Set a valid ansible_user for {name}")
-    args = ["ssh", "-o", "HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
-            "-o", "KbdInteractiveAuthentication=no", "-o", "Compression=no", "-o", "ForwardAgent=no",
-            "-o", "ConnectTimeout=15", "-o", "ConnectionAttempts=1", "-o", "StrictHostKeyChecking=yes",
-            "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-p", str(port), "-l", user]
-    args.extend(shlex.split(str(variables.get("ansible_ssh_common_args", ""))))
-    return args
+    return ssh_args(server, KNOWN_HOSTS)
 
 
 def check_ssh():
@@ -230,7 +135,22 @@ def check_ssh():
 
 
 def main(command, extra):
-    if command == "dnsfilter-admin-setup":
+    if command in {"server-backup", "server-backup-verify", "server-restore",
+                   "dnsfilter-renewal-setup", "dnsfilter-renew", "dnsfilter-renewal-disable"}:
+        from dnsfilter_admin import renewal
+        if extra or not sys.stdin.isatty():
+            raise ValueError(f"Run make {command} in an interactive terminal without arguments")
+        server = None if command == "server-backup-verify" else select_server(servers())
+        if command.startswith("server-"):
+            from server_backup import manage
+            manage(command, server, ssh_command, INVENTORY)
+        else:
+            renewal(command, server, ssh_command, INVENTORY)
+    elif command in {"dnsfilter-update-resolvers", "dnsfilter-rollback-resolvers"}:
+        action = "refresh" if command == "dnsfilter-update-resolvers" else "rollback"
+        run("ansible-playbook", "-i", INVENTORY, "wireguard_resolvers.yml",
+            "--extra-vars", json.dumps({"dnsfilter_resolver_action": action}), *extra)
+    elif command == "dnsfilter-admin-setup":
         from dnsfilter_admin import configure
         if extra:
             raise ValueError("Use make dnsfilter-admin-setup without additional playbook arguments")
@@ -297,6 +217,8 @@ if __name__ == "__main__":
     try:
         Path("/tmp/wireguard").mkdir(mode=0o700, exist_ok=True)
         main(sys.argv[1], sys.argv[2:])
+    except KeyboardInterrupt:
+        sys.exit(130)
     except subprocess.CalledProcessError as error:
         sys.exit(error.returncode)
     except (ValueError, OSError, EOFError) as error:

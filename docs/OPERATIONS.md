@@ -260,6 +260,16 @@ Changes to provider addresses require a helper update. No shared CDN ranges
 are blocked. The host-network dnsfilter service uses the server's own output
 path, so upstream HTTPS resolution and list downloads remain available.
 
+Full setup also registers [HaGeZi’s encrypted DNS list](https://github.com/hagezi/dns-blocklists#doh)
+as `wg-hagezi-doh` in the running filter. The service refreshes the source on
+its normal schedule (24 hours by default). This blocks known hostnames on shared
+hosting without denying other sites at the same IP address. Hybrid and local
+profiles use their selected lists. Profiles with ad filtering off or upstream-only
+skip public lists. Nine separate exact denies cover common Cloudflare, Google,
+AdGuard and Quad9 names even in those modes. Existing exact exceptions are
+preserved. Whitelists or profile overrides can still allow a name. Lightweight
+mode gets only the firewall restrictions.
+
 For an existing filtered VPN, run the following from the controller. The first
 command reapplies the managed UFW policy and refreshes the running VPN rules.
 Keep an independent SSH connection available. A DNS image upgrade alone leaves
@@ -267,9 +277,21 @@ the installed firewall helper unchanged.
 
 ```bash
 make vpn-firewall-setup
+make dnsfilter-update-resolvers   # full mode only
 make vpn-check
 make dnsfilter-status
 ```
+
+Check `encrypted_dns_source` for the enabled revision, entry count and any
+download errors. Setup installs missing rules and sources after the VPN is up.
+An unsuccessful refresh leaves the previous revision in use. For a bad update,
+`make dnsfilter-rollback-resolvers` switches to the previous revision if one
+exists. It keeps the exact denies and normal update schedule. To verify the
+hostname policy from a connected peer, expect `NXDOMAIN` from
+`dig @10.99.0.1 cloudflare-dns.com A` and the same query with `+tcp`. Clear
+cached answers before testing browsers. A connection to a cached, unlisted IP
+can still succeed. Use managed device policies for browser Secure DNS, Private
+DNS and always-on tunnel settings where those controls are required.
 
 Check for a pass on **VPN encrypted DNS restrictions** and inspect
 `vpn_encrypted_dns_restrictions` alongside both DNS redirects. From a connected
@@ -507,6 +529,42 @@ and packages are separate and remain on the server.
   `issue` before expiry, or use a DNS provider plugin for automated issuance and
   renewal. Expired credentials can prevent DNS startup.
 
+#### Automatic renewal with INWX
+
+Once the administrator dashboard works, run `make dnsfilter-renewal-setup`
+from an interactive terminal. This option requires a zone managed through the
+[INWX DNS API supported by Lego](https://go-acme.github.io/lego/dns/inwx/).
+Keep the A record pointing to the private gateway. Review the subscriber terms,
+then enter an ACME contact email and dedicated INWX credentials. Grant only the
+DNS access this zone needs. If required, use the TOTP seed, which grants the
+server the ability to generate codes. Keep these values out of the inventory,
+shell arguments and Git. The controller sends them on SSH stdin. The gateway
+stores them in `/etc/wireguard-dnsfilter/renewal/inwx.json` with mode 0600,
+outside the container mount.
+
+Setup installs the packaged Lego client and requests a separate Let's Encrypt
+certificate via DNS-01. It leaves the existing Certbot lineage intact. Lego
+handles TXT creation and cleanup. No public HTTP listener is required. A
+persistent systemd timer checks twice daily with random delay and renews within
+30 days of expiry. Only a changed pair triggers a DNS restart. The helper checks
+the chain, hostname, validity and private key before deployment and restores
+the previous pair if the DNS health or UDP/TCP probes fail.
+
+```bash
+make dnsfilter-renew          # check now, including deployment of pending Lego output
+make dnsfilter-status         # inspect certificate_expiry and certificate_renewal_timer
+make dnsfilter-renewal-disable  # confirm to stop checks and delete the INWX settings
+```
+
+Check `sudo journalctl -u wireguard-dnsfilter-renew.service` on the gateway for
+timer failures. Check the provider account, time, DNS delegation and outbound
+connectivity. If `renewal/pending` remains after an interruption, stop changes
+and preserve both the installed files and staged originals. Check the matching
+pair and DNS health before clearing recovery files. Re-run setup after changing
+the administrator hostname or provider credentials. Disabling renewal leaves
+the installed certificate and Lego account on disk. Revoke obsolete provider
+access and protect older backups containing the credentials.
+
 #### Retrying a failed DNS challenge
 
 If Certbot reports `NXDOMAIN` or an incorrect TXT value, rerun
@@ -559,6 +617,94 @@ Dockerfile archive URL, SHA-256, OCI revision and version together. Resolve and
 pin any new Go sums without relaxing the offline test or module checks. Run the
 local and security checks below and rehearse upgrade and recovery with a staging
 peer before updating production.
+
+### Gateway backup and recovery
+
+#### Save and verify
+
+```bash
+make server-backup
+make server-backup-verify
+```
+
+Select the gateway and enter a unique passphrase of at least 16 characters.
+Use a password manager and keep a separate recovery copy of the passphrase.
+The controller streams the snapshot over verified SSH, encrypts it with
+AES-256-GCM and a fresh scrypt salt, then authenticates and inspects the saved
+data before publishing a mode-0600 file in `backups/`. Copy it to separate
+protected storage. The verification command prompts for a numbered archive
+and runs without network, inventory or agent access inside the cached controller.
+The controller build itself may need network access if layers are missing.
+
+The archive includes the WireGuard interface and key, peers, saved profiles,
+Rosenpass identities, reserved addresses, DNS YAML, an online SQLite snapshot
+including committed WAL data, dashboard credentials, Lego state and any stored
+INWX credentials. It remembers the project’s disabled automatic-update setting.
+Active enrollment, revocation and DNS recovery conflicts stop the backup.
+Verification checks the dashboard hostname against the certificate, checks the
+private key and password hash, and requires the administrator address to belong
+to an enrolled peer. Stored renewal credentials must name the same hostname.
+This offline check cannot confirm public trust or log in to the DNS provider.
+Avoid simultaneous maintenance. The controller supports up to 192 MiB of
+uncompressed file content and uses its private temporary filesystem for checks.
+
+This covers the project-managed VPN stack. Keep the matching repository
+revision, inventory and SSH access separately. Preserve unrelated services,
+custom OS files, Certbot accounts and image rollback sets independently.
+The archive excludes operating system images, SSH host keys, running sessions
+and controller-only exports. Rebuilding services requires package repositories
+and the pinned source downloads.
+
+#### Recover to a replacement VPS
+
+1. Use a fresh supported Debian or Ubuntu host with Python 3, systemd and
+   independent console access. Use x86-64 for Rosenpass. Install your SSH public
+   key, update the local inventory, verify the replacement host fingerprint
+   with `make trust-host` and run `make check-ssh`. Keep the old gateway offline.
+2. Place the trusted archive in `backups/` and run `make server-backup-verify`.
+   Confirm that the backup postdates revocations. If it predates any, block
+   incoming VPN traffic at the provider until you revoke those peers again.
+3. Run `make server-restore`. Select the replacement and archive, unlock it and
+   type the requested confirmation. The command refuses existing VPN state.
+   It enables UFW for the selected SSH and VPN ports. For a full DNS deployment
+   it also protects the dashboard ports before copying the service files.
+   Opt in to project OS and
+   SSH hardening only with verified key access. This also installs Fail2Ban and
+   limits SSH to the inventory user.
+4. Recovery stages private files, rebuilds services with the saved network
+   settings, starts configured renewal and runs VPN diagnostics. An expired
+   admin certificate leaves HTTPS and automatic renewal off while VPN and DNS
+   recover. Run `make dnsfilter-admin-setup` to install a valid pair. If you
+   use INWX, run `make dnsfilter-renewal-setup` to enable renewal again.
+5. Check `make vpn-client-list`, `make vpn-check` and, for filtered gateways,
+   `make dnsfilter-status`. Update public endpoint DNS or client endpoint IPs
+   if they changed, including Rosenpass routes. Verify a handshake, DNS over both
+   transports, internet access and dashboard permissions from a real peer.
+   Reboot and repeat the checks. Take a new backup after any access changes.
+
+#### Resume an interrupted recovery
+
+Keep the original archive. Confirm that the previous command has stopped,
+correct the reported problem and rerun `make server-restore` with that archive
+on the same replacement. Confirm the target again. The gateway remembers the
+firewall or hardening choice and repeats the first unfinished step.
+
+| Interrupted step | What happens on retry |
+| --- | --- |
+| Firewall or hardening | Reapply the selected playbook. Verify console and SSH access first. |
+| File transfer | Send the archive again and verify its checksum. Keep directories already installed if their identities and contents still match. |
+| Service setup | Rebuild from installed files, including the saved dashboard policy if the temporary DNS listener was still in use. |
+| Renewal or diagnostics | Repeat the unfinished operation without copying the database or peer registry again. |
+
+The root-only checkpoint at `/etc/.wireguard-restore.json` records the archive
+fingerprint, step and installed file identities. A different archive, replaced
+state directory or changed server key stops recovery. Preserve the checkpoint
+and investigate unexpected changes from the provider console. If DNS setup
+reports a retained lock or pending rollback, resolve that deployment first.
+Avoid concurrent administration until recovery finishes. The checkpoint blocks
+new backups until the final diagnostics succeed. After completion a new restore
+refuses the occupied host. If SSH disconnected during final confirmation, check
+the gateway and its diagnostics before attempting another restore.
 
 ### Firewall Setup
 Secure the server by blocking external access to sensitive ports (like DNS:53 and Web:8080) while allowing VPN clients and SSH.
@@ -761,6 +907,16 @@ You will be asked to enter the client name to export as a private PNG under `cli
 
 For further help and a list of all available commands, run `make help`.
 
+## Code organization
+
+| Responsibility | Entry points |
+| --- | --- |
+| Container isolation and command dispatch | `scripts/container` selects mounts and networking. `scripts/container_cli.py` dispatches commands. `scripts/gateway.py` handles inventory selection, host trust and SSH. |
+| VPN configuration and enrollment | `files/wireguard_manager.py` coordinates changes under the gateway lock. `wireguard_config.py` parses and writes configuration, `wireguard_export.py` builds client bundles and `wireguard_rosenpass.py` manages Rosenpass. |
+| DNS deployment | `roles/dnsfilter/tasks/main.yml` holds the deployment lock across preflight, policy, image preparation and activation. The calling playbook coordinates rollback and dashboard startup with WireGuard. |
+| DNS release changes | `library/dnsfilter_release.py` selects and verifies the candidate, then performs activation and recovery on the gateway in one Ansible call. |
+| Backup and recovery | `scripts/server_backup.py` handles archive selection and storage. `backup_crypto.py` authenticates and encrypts archives, `backup_validation.py` checks their contents and `server_restore.py` drives recovery. `files/server_state.py` runs on the gateway with Python's standard library. |
+
 ## Local tests
 
 The regression tests cover peer preservation, client input handling, IPv4/IPv6
@@ -772,6 +928,7 @@ replace a deployment test on the intended server OS.
 
 ```shell
 make test
+make recovery-test
 make syntax-check
 make deps-check
 make dnsfilter-test
@@ -781,8 +938,14 @@ These commands run as a non-root user with a read-only root filesystem, temporar
 home and scratch directories, dropped capabilities, resource limits and no runtime
 network access. They receive no inventory, SSH agent, host home directory or client
 exports. The initial image build still needs network access to fetch pinned artifacts.
+`recovery-test` runs the recovery subset of `make test`. It uses disposable
+directories and a separate gateway process to check that only verified backups
+are published. It also exercises truncated transfers,
+interrupted publication, failed playbooks, retries, mismatched archives and
+changed keys. External service commands and ownership changes are simulated.
 `dnsfilter-test` runs the pinned Go binary with local upstream fixtures, verifies
-malware/adult policy and both DNS transports, and tests the real Ansible file recovery
+malware/adult policy and both DNS transports, restores the gateway's online
+SQLite snapshot and tests the real Ansible file recovery
 workflow with simulated container/service management. It contacts no public DNS servers.
 
 On Linux with rootless Podman, additional tests use a disposable systemd container:
@@ -794,7 +957,10 @@ make integration-test
 
 `firewall-test` generates a mobile bundle with real WireGuard keys, decodes its
 PNG with ZBar and compares the payload byte for byte with the profile before
-and after rotation. The fixture simulates the server interface for this check.
+and after rotation. It also checks the gateway identity and profile after an
+encrypted backup and restore. It kills an SSH client after file transfer and
+resumes through a new connection, checking that the profile stays in place.
+The fixture simulates the server interface and recovery playbooks for these checks.
 It also exercises real Netfilter rollback after a partial rule update and
 SIGKILL of a hook process, with a simulated WireGuard service lifecycle. It also runs
 Fail2Ban, the installed unattended-upgrades matcher, and the actual Ansible/UFW tasks

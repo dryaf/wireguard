@@ -1,0 +1,13 @@
+---
+- name: Manage the encrypted DNS blocklist in the running full-mode filter
+  ansible.builtin.script:
+    cmd: "files/dnsfilter_resolvers.py {{ dnsfilter_resolver_action | default('ensure') | quote }}"
+    executable: /usr/bin/python3
+  register: resolver_update
+  changed_when: resolver_update.stdout | default('') is search('^Updated ')
+  when: not ansible_check_mode
+
+- name: Report encrypted DNS list revision
+  ansible.builtin.debug:
+    msg: "{{ resolver_update.stdout | trim }}"
+  when: not ansible_check_mode

@@ -1,0 +1,49 @@
+---
+- name: Choose full mode for new installations and preserve existing deployments
+  ansible.builtin.set_fact:
+    dnsfilter_full: "{{ dnsfilter_saved_policy | dnsfilter_full_mode(dnsfilter_mode | default(none)) }}"
+    dnsfilter_existing_full: "{{ dnsfilter_saved_policy.get('database', {}).get('enabled', false) }}"
+    dnsfilter_defer_web: false
+
+- name: Combine managed DNS defaults with installed policy
+  ansible.builtin.set_fact:
+    dnsfilter_candidate_policy: >-
+      {{ lookup('template', 'templates/dnsfilter.yml.j2') | from_yaml |
+         dnsfilter_setup_policy(dnsfilter_saved_policy, dnsfilter_admin_peer | default(none),
+                                dnsfilter_admin_hostname | default(none)) }}
+  when: not dnsfilter_update_only | default(false)
+  no_log: true
+
+- name: Require an installed full policy for HTTPS setup
+  ansible.builtin.assert:
+    that:
+      - dnsfilter_existing_full
+      - (dnsfilter_saved_policy | dnsfilter_runtime).dashboard_addr is defined
+      - dnsfilter_previous_service.state | default('') == 'running'
+    fail_msg: Enable full mode with DNSFILTER=yes DNSFILTER_MODE=full make vpn-server-setup first.
+  when: dnsfilter_admin_change | default(false)
+
+- name: Set only the administrator grant and origin on the installed policy
+  ansible.builtin.set_fact:
+    dnsfilter_candidate_policy: "{{ dnsfilter_saved_policy | dnsfilter_setup_policy(dnsfilter_saved_policy, dnsfilter_admin_peer, dnsfilter_admin_hostname) }}"
+  when: dnsfilter_admin_change | default(false)
+  no_log: true
+
+- name: Prepare the requested flag without changing other DNS settings
+  ansible.builtin.set_fact:
+    dnsfilter_candidate_policy: "{{ dnsfilter_saved_policy | dnsfilter_update_policy(dnsfilter_category, dnsfilter_value) }}"
+  when: dnsfilter_update_only | default(false) and not dnsfilter_admin_change | default(false)
+  no_log: true
+
+- name: Validate container paths and listener scope
+  ansible.builtin.set_fact:
+    dnsfilter_runtime_settings: "{{ dnsfilter_candidate_policy | dnsfilter_runtime }}"
+    dnsfilter_admin_ip: "{{ dnsfilter_candidate_policy.get('dashboard', {}).get('admin', {}).get('allowed_clients', [''])[0].split('/')[0] }}"
+    dnsfilter_build: "{{ not dnsfilter_update_only | default(false) and (not dnsfilter_existing_full or not dnsfilter_previous_files.results[1].stat.exists) }}"
+
+- name: Stage the validated settings without rewriting unchanged YAML
+  ansible.builtin.copy:
+    content: "{{ dnsfilter_previous_config.content | b64decode if dnsfilter_candidate_policy == dnsfilter_saved_policy else dnsfilter_candidate_policy | to_nice_yaml }}"
+    dest: "{{ dnsfilter_stage.path }}/config.yml"
+    mode: '0444'
+  no_log: true

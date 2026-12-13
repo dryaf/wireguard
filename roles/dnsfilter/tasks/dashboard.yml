@@ -14,7 +14,7 @@
         state: restarted
 
     - name: Verify DNS after enabling the web listeners
-      ansible.builtin.include_tasks: verify_dnsfilter.yml
+      ansible.builtin.include_tasks: verify.yml
   rescue:
     - name: Retain working DNS routing after a dashboard failure
       ansible.builtin.copy:
@@ -29,7 +29,7 @@
         state: restarted
 
     - name: Verify restored DNS
-      ansible.builtin.include_tasks: verify_dnsfilter.yml
+      ansible.builtin.include_tasks: verify.yml
 
     - name: Explain the partial installation
       ansible.builtin.fail:

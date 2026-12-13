@@ -31,7 +31,7 @@ needs_inventory=false
 needs_agent=false
 write_hosts=false
 case "$operation" in
-    build|test|syntax-check|deps-check) ;;
+    build|test|syntax-check|deps-check|server-backup-verify) ;;
     dnsfilter-test) target=dnsfilter-tests ;;
     integration-test|firewall-test)
         [[ $(uname -s) == Linux && $engine_version == *[Pp]odman* ]] || fail 'Native integration tests require rootless Podman on Linux.'
@@ -43,7 +43,7 @@ case "$operation" in
     init) ;;
     trust-host) needs_inventory=true; write_hosts=true; network=default ;;
     clean_known_hosts) needs_inventory=true; write_hosts=true ;;
-    check-ssh|vpn-server-setup|vpn-firewall-setup|vpn-server-status|vpn-client-add|vpn-client-remove|vpn-client-qrcode|vpn-client-list|vpn-check|vpn-debug|vpn-monitor|check-auto-upgrades|enable-auto-upgrades|disable-auto-upgrades|server-hardening|playbook|dnsfilter-admin-setup|dnsfilter-check-update|dnsfilter-upgrade|dnsfilter-rollback|dnsfilter-status|dnsfilter-logs|dnsfilter-monitor|dnsfilter-enable-ads|dnsfilter-disable-ads|dnsfilter-enable-porn|dnsfilter-disable-porn|dnsfilter-enable-malware|dnsfilter-disable-malware)
+    dnsfilter-update-resolvers|dnsfilter-rollback-resolvers|dnsfilter-renewal-setup|dnsfilter-renew|dnsfilter-renewal-disable|server-backup|server-restore|check-ssh|vpn-server-setup|vpn-firewall-setup|vpn-server-status|vpn-client-add|vpn-client-remove|vpn-client-qrcode|vpn-client-list|vpn-check|vpn-debug|vpn-monitor|check-auto-upgrades|enable-auto-upgrades|disable-auto-upgrades|server-hardening|playbook|dnsfilter-admin-setup|dnsfilter-check-update|dnsfilter-upgrade|dnsfilter-rollback|dnsfilter-status|dnsfilter-logs|dnsfilter-monitor|dnsfilter-enable-ads|dnsfilter-disable-ads|dnsfilter-enable-porn|dnsfilter-disable-porn|dnsfilter-enable-malware|dnsfilter-disable-malware)
         needs_inventory=true; needs_agent=true; network=default ;;
     *) fail "Unknown container command: $operation" ;;
 esac
@@ -108,6 +108,19 @@ if [[ $operation == vpn-client-add || $operation == vpn-client-qrcode || $operat
     chmod 700 -- "$output_dir"
     mount_file "$output_dir" /workspace/clients rw
 fi
+case "$operation" in
+    server-backup|server-backup-verify|server-restore)
+        backup_dir="$project_root/backups"
+        [[ ! -L $backup_dir ]] || fail 'Refusing a symlinked backups directory.'
+        mode=readonly
+        if [[ $operation == server-backup ]]; then
+            mkdir -p -- "$backup_dir"
+            chmod 700 -- "$backup_dir"
+            mode=rw
+        fi
+        [[ -d $backup_dir ]] || fail 'Place encrypted archives in backups/ first.'
+        mount_file "$backup_dir" /workspace/backups "$mode" ;;
+esac
 if [[ $operation == deps-lock ]]; then
     mkdir -p locks
     mount_file "$project_root/locks" /workspace/locks rw

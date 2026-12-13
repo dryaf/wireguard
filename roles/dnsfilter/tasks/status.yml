@@ -53,6 +53,32 @@
   changed_when: false
   check_mode: false
 
+- name: Inspect the encrypted DNS source
+  ansible.builtin.command:
+    argv: [podman, exec, wireguard-dnsfilter, /dns-filter, -configFile, /etc/dnsfilter.yml, -admin, list]
+  register: resolver_sources
+  when: dnsfilter_status_policy.get('database', {}).get('enabled', false)
+  failed_when: false
+  changed_when: false
+  check_mode: false
+
+- name: Check renewal timer state
+  ansible.builtin.command:
+    argv: [systemctl, is-active, wireguard-dnsfilter-renew.timer]
+  register: renewal_timer
+  failed_when: false
+  changed_when: false
+  check_mode: false
+
+- name: Read administrator certificate expiry
+  ansible.builtin.command:
+    argv: [openssl, x509, -in, /etc/wireguard-dnsfilter/admin/admin.crt, -noout, -enddate]
+  register: admin_expiry
+  when: dnsfilter_status_policy.get('dashboard', {}).get('admin', {}).get('enabled', false)
+  failed_when: false
+  changed_when: false
+  check_mode: false
+
 - name: Report DNS filter status
   ansible.builtin.debug:
     msg:
@@ -61,6 +87,9 @@
       mode: "{{ 'full' if dnsfilter_status_policy.get('database', {}).get('enabled', false) else 'lightweight' }}"
       dashboard: "{{ 'http://' ~ dnsfilter_status_policy.dashboard.listen_addr ~ '/' if dnsfilter_status_policy.get('dashboard', {}).get('enabled', false) else 'off' }}"
       administration: "{{ dnsfilter_status_policy.get('dashboard', {}).get('admin', {}).get('origin', 'off') }}"
+      certificate_renewal_timer: "{{ renewal_timer.stdout | default('unavailable') }}"
+      certificate_expiry: "{{ admin_expiry.stdout | default('off', true) }}"
+      encrypted_dns_source: "{{ (resolver_sources.stdout | default('[]', true) | from_json | selectattr('name', 'equalto', 'wg-hagezi-doh') | first | default('not installed')) if resolver_sources.rc | default(1) == 0 else 'unavailable' }}"
       hourly_statistics: "{{ dnsfilter_status_policy.get('statistics', {}).get('hourly', false) }}"
       profiles: "{{ dnsfilter_status_policy.get('profiles', {}).get('enabled', false) }}"
       filtering_mode: "{{ dnsfilter_status_policy.get('blocklists', {}).get('mode', 'upstream') }}"

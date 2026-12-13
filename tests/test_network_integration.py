@@ -1,6 +1,7 @@
 """Explicit integration entry point; requires a disposable systemd container."""
 
 from contextlib import contextmanager
+import io
 import os
 from pathlib import Path
 import shutil
@@ -17,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "files"), str(ROOT / "filter_plugins")]
 from wireguard import FilterModule
 from wireguard_firewall import OperationError, run_command
-from wireguard_manager import WireGuardManager, atomic_write
+from wireguard_config import atomic_write
+from wireguard_manager import WireGuardManager
 from wireguard_policy import split_peers, usable_key
 
 
@@ -37,10 +39,15 @@ def check_mobile_exports(environment):
         return run_command(argv, stdin=stdin)
 
     with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp)
+        source = Path(temp) / "source"
+        root = source / "etc/wireguard"
+        root.mkdir(parents=True, mode=0o700)
+        (source / "run").mkdir()
         manager = WireGuardManager(root, runner=run)
         manager.initialize_key()
-        atomic_write(manager.config_path, "[Interface]\nPrivateKey = " + (root / "privatekey").read_text() + "\n")
+        atomic_write(manager.config_path, environment.get_template("wg0.conf.j2").render(
+            server_priv_key_final=(root / "privatekey").read_text().strip(),
+            wireguard_address="10.99.0.1/24", wireguard_port=51820, dns_server="1.1.1.1"))
         template = root / "client.template"
         template.write_text(environment.get_template("client.conf.j2").render(
             client_address="$WG_CLIENT_ADDRESS", client_private_key={"stdout": "$WG_CLIENT_PRIVATE_KEY"},
@@ -62,7 +69,29 @@ def check_mobile_exports(environment):
                 assert bundle.read("phone.png") == (root / "phone.png").read_bytes()
             decoded = subprocess.check_output(["zbarimg", "--nodbus", "--quiet", "--raw", root / "phone.png"])
             assert decoded == profile + b"\n", "Mobile QR does not match the exported profile"
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import server_backup
+        import server_state
+
+        target = Path(temp) / "target"
+        (target / "etc").mkdir(parents=True)
+        (target / "var/lib").mkdir(parents=True)
+        stream, encrypted, verified = io.BytesIO(), io.BytesIO(), io.BytesIO()
+        server_state.backup(stream, source)
+        stream.seek(0)
+        password = os.urandom(32)
+        server_backup.encrypt(stream, encrypted, password)
+        settings, timer = server_backup.verify(encrypted, password, verified)
+        assert not settings["dnsfilter_enabled"] and settings["dns_server"] == "1.1.1.1" and not timer
+        server_state.restore(verified, target)
+        restored = WireGuardManager(target / "etc/wireguard", runner=run)
+        assert restored.server_config() == manager.server_config()
+        restored.qr("phone")
+        assert (restored.directory / "phone.conf").read_bytes() == profile
+        assert run_command(["wg", "pubkey"], stdin=(restored.directory / "privatekey").read_text()).strip() == client.key
     print("PASS: real mobile QR payload matches the profile before and after PSK rotation")
+    print("PASS: encrypted gateway recovery preserves real WireGuard identity and mobile profile")
+    return verified.getvalue()
 
 
 @contextmanager
@@ -230,12 +259,12 @@ def main():
     from test_native_firewall import run_tests
     from test_apparmor_policy import check_profile_syntax
     check_profile_syntax()
-    check_mobile_exports(environment)
+    verified_archive = check_mobile_exports(environment)
     subprocess.run(["/usr/bin/python3", str(ROOT / "tests/test_netlink_message.py")], check=True)
     subprocess.run(["/usr/bin/python3", "/usr/local/lib/wireguard-manager/wireguard_manager.py", "check-rosenpass-unit"], check=True)
     check_reload_service()
     run_tests(environment)
-    platform_checks(environment)
+    platform_checks(environment, verified_archive)
     if sys.argv[1:] == ["--firewall-only"]:
         return
     try:
@@ -388,15 +417,14 @@ sys.exit(result.returncode)
     print("PASS: service shutdown removes owned rules and preserves unrelated rules")
 
 
-def platform_checks(environment):
+def platform_checks(environment, verified_archive):
     from test_native_ssh import run_tests as ssh_checks
-    ssh_checks(ROOT)
+    ssh_checks(ROOT, verified_archive)
 
     # A journal-only server has no auth.log. Exercise the exact jail generated
     # by the playbook with the installed daemon, including its systemd backend.
     import yaml
-    install = yaml.safe_load((ROOT / "tasks/install_dnsfilter.yml").read_text())
-    block = next(task["block"] for task in install if "block" in task)
+    block = yaml.safe_load((ROOT / "roles/dnsfilter/tasks/preflight.yml").read_text())
     port_check = next(task["ansible.builtin.command"]["argv"] for task in block
                       if task["name"] == "Check reserved ports before the first installation")
     assert not run_command(port_check).strip()

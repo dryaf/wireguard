@@ -1,0 +1,92 @@
+---
+- name: Create a build context containing only the pinned recipe
+  ansible.builtin.file:
+    path: "{{ dnsfilter_stage.path }}/build"
+    state: directory
+    mode: '0700'
+  when: dnsfilter_build
+
+- name: Stage the pinned container build recipe
+  ansible.builtin.copy:
+    src: Dockerfile
+    dest: "{{ dnsfilter_stage.path }}/build/Containerfile"
+    mode: '0600'
+  when: dnsfilter_build
+
+- name: Build the pinned DNS filter entirely inside containers
+  ansible.builtin.command:
+    argv:
+      - podman
+      - build
+      - --target=dnsfilter-runtime
+      - "--label=io.dryaf.wireguard.recipe={{ lookup('file', 'Dockerfile') | dnsfilter_recipe_hash }}"
+      - --memory=1g
+      - "--iidfile={{ dnsfilter_stage.path }}/image-id"
+      - "--file={{ dnsfilter_stage.path }}/build/Containerfile"
+      - "{{ dnsfilter_stage.path }}/build"
+  changed_when: false
+  when: dnsfilter_build
+
+- name: Read the exact built image ID
+  ansible.builtin.slurp:
+    src: "{{ dnsfilter_stage.path }}/image-id"
+  register: dnsfilter_built_image
+  when: dnsfilter_build
+
+- name: Record the immutable DNS filter image
+  ansible.builtin.set_fact:
+    dnsfilter_image_id: "{{ dnsfilter_built_image.content | b64decode | trim }}"
+  when: dnsfilter_build
+
+- name: Reuse the installed immutable image for a policy-only change
+  ansible.builtin.set_fact:
+    dnsfilter_image_id: "{{ (dnsfilter_previous_unit.content | b64decode | regex_findall('(?m)^ExecStart=/usr/bin/podman run .* (sha256:[a-f0-9]{64})$') | first) | default('') }}"
+  when: not dnsfilter_build
+
+- name: Validate the immutable image identifier
+  ansible.builtin.assert:
+    that:
+      - dnsfilter_image_id is match('^sha256:[a-f0-9]{64}$')
+
+- name: Validate the policy in an isolated non-root container
+  ansible.builtin.command:
+    argv:
+      - podman
+      - run
+      - --rm
+      - --pull=never
+      - --network=none
+      - --read-only
+      - --user=65532:65532
+      - --cap-drop=ALL
+      - --security-opt=no-new-privileges
+      - --pids-limit=128
+      - --memory=256m
+      - "--mount=type=bind,src={{ dnsfilter_stage.path }}/config.yml,dst=/etc/dnsfilter.yml,readonly"
+      - "{{ dnsfilter_image_id }}"
+      - -checkConfig
+      - -configFile
+      - /etc/dnsfilter.yml
+  changed_when: false
+
+- name: Validate persistent policy and preload first-use lists
+  ansible.builtin.include_tasks: full.yml
+  when: dnsfilter_runtime_settings | length > 0
+
+- name: Stage and check HTTPS credentials before changing the service
+  ansible.builtin.include_tasks: admin.yml
+  when: dnsfilter_admin_change | default(false)
+
+- name: Stage the container service definition
+  ansible.builtin.template:
+    src: templates/wireguard-dnsfilter.service.j2
+    dest: "{{ dnsfilter_stage.path }}/unit"
+    mode: '0600'
+  when: not dnsfilter_update_only | default(false) or dnsfilter_admin_change | default(false)
+
+- name: Preserve the installed unit during a policy-only change
+  ansible.builtin.copy:
+    content: "{{ dnsfilter_previous_unit.content | b64decode }}"
+    dest: "{{ dnsfilter_stage.path }}/unit"
+    mode: '0600'
+  when: dnsfilter_update_only | default(false) and not dnsfilter_admin_change | default(false)

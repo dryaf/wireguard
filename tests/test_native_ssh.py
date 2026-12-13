@@ -1,6 +1,11 @@
 """Render the locked role's real template and exercise the patched client."""
 
+from contextlib import ExitStack
+import hashlib
+import io
 from pathlib import Path
+import shlex
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -9,7 +14,61 @@ import time
 import yaml
 
 
-def run_tests(root):
+def check_restore_disconnect(root, directory, args, archive):
+    """Lose a real SSH connection after publication, then resume without retransmission."""
+    import server_restore
+    import server_state
+
+    target = directory / "replacement"
+    for subdir in ("etc", "run", "var/lib"):
+        path = target / subdir
+        path.mkdir(parents=True)
+        shutil.chown(path, user="wg-ssh-test")
+    # Run the same session code as the gateway helper, confined to a disposable
+    # directory owned by the unprivileged SSH account. No sudo or live services.
+    helper = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from server_state import recovery_session
+os.umask(0o077)
+recovery_session(sys.stdin.buffer, sys.stdout, sys.argv[3], int(sys.argv[4]), Path(sys.argv[2]))
+"""
+    command = ["ssh", *args, "-T", "127.0.0.1", shlex.join([
+        "/usr/bin/python3", "-I", "-c", helper, str(root / "files"), str(target),
+        hashlib.sha256(archive).hexdigest(), str(len(archive)),
+    ])]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        try:
+            assert proc.stdout.readline() == b"choose\n"
+            proc.stdin.write(b"firewall\nok\n" + archive)
+            proc.stdin.flush()
+            assert proc.stdout.readline() == b"firewall\n"
+            assert proc.stdout.readline() == b"upload\n"
+            assert proc.stdout.readline() == b"setup\n"
+        finally:
+            proc.kill()
+    for _ in range(100):
+        try:
+            with ExitStack() as stack:
+                server_state.lock(stack, target / server_state.SESSION_LOCK)
+            break
+        except BlockingIOError:
+            time.sleep(.05)
+    else:
+        raise AssertionError("Gateway lock still held after SSH disconnect")
+    installed = target / "etc/wireguard/phone.conf"
+    before = installed.stat().st_ino, installed.read_bytes()
+    actions = []
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        server_restore.run_steps(proc, io.BytesIO(), actions.append)
+    assert proc.returncode == 0 and actions == ["setup", "renewal", "verify"]
+    assert before == (installed.stat().st_ino, installed.read_bytes())
+    assert not (target / server_state.JOURNAL).exists()
+    print("PASS: killed SSH restore resumes with the original mobile profile in place")
+
+
+def run_tests(root, verified_archive):
     def run(*args, **kwargs):
         return subprocess.run(args, check=True, capture_output=True, text=True, **kwargs).stdout
 
@@ -82,6 +141,7 @@ def run_tests(root):
                     "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={directory / 'known_hosts'}",
                     "-o", "Port=22222", "-o", "User=wg-ssh-test", "-i", str(directory / "client"))
             assert run("ssh", *args, "127.0.0.1", "printf ssh-ok").strip() == "ssh-ok"
+            check_restore_disconnect(root, directory, args, verified_archive)
             batch = directory / "batch"
             batch.write_text(f"get {directory}/client.pub {directory}/downloaded.pub\n")
             run("sftp", *args, "-b", str(batch), "127.0.0.1")

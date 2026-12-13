@@ -11,6 +11,7 @@ import tempfile
 import time
 
 from wireguard import wireguard_safe_client_name
+from wireguard_config import atomic_write, read_config, sections
 from wireguard_firewall import OperationError
 
 
@@ -194,3 +195,94 @@ def recover_client_config(name, profile, port, server_public):
             if routes == expected.splitlines():
                 return toml
     raise OperationError("Cannot recover client.toml without matching Rosenpass routes. Restore the client backup.")
+
+
+def check_listener(run, port):
+    pid = run(["systemctl", "show", "--property=MainPID", "--value", UNIT]).strip()
+    if not pid.isdecimal():
+        raise OperationError("Cannot determine the Rosenpass service PID")
+    wait_ready(run, port, int(pid))
+
+
+def reconcile(root, run, config, peers, *, activate=True, revoking=False, reloading=False):
+    required = any(p.mode == "rosenpass" for p in peers)
+    if not required and not (root / "port").exists():
+        return False
+    check_service(run)
+    port = int(read_config(root / "port"))
+    interface = sections(config)[0]["values"]
+    if not 1 <= port <= 65535 or port in (53, 1053, 18080) or str(port) in interface.get("listenport", []):
+        raise OperationError("Rosenpass requires a dedicated UDP port")
+    content = server_config(root, peers, port)
+    path = root / "server.toml"
+    stamp = root / ".loaded"
+    state = service_state(run)
+    enabled = state.get("UnitFileState") == "enabled"
+    active = state.get("ActiveState") == "active"
+    if not required:
+        # Retain the identity and port for re-enrollment. No daemon or
+        # binary is needed to retire the last peer, even with wg0 down.
+        stamp.unlink(missing_ok=True)
+        changed = state.get("ActiveState") != "inactive" or state.get("UnitFileState") != "disabled"
+        try:
+            if changed:
+                run(["systemctl", "disable", "--now", UNIT])
+        finally:
+            try:
+                changed = firewall(run, port, enabled=False) or changed
+            finally:
+                changed = atomic_write(path, content) or changed
+        return changed
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    previous = read_config(path)
+    with tempfile.TemporaryDirectory(dir=root) as directory:
+        candidate = Path(directory) / "server.toml"
+        atomic_write(candidate, content)
+        run(["rosenpass", "validate", str(candidate)])
+    changed = atomic_write(path, content)
+    if not activate:
+        stamp.unlink(missing_ok=True)
+        return changed
+    try:
+        restart = changed or read_config(stamp) != digest
+        if restart:
+            stamp.unlink(missing_ok=True)
+        if reloading:
+            # Rosenpass is ordered After=wg-quick. Stop the stale daemon
+            # synchronously, but let systemd start it after ExecReload exits.
+            # ExecStartPost verifies the new listener before it goes active.
+            if restart:
+                run(["systemctl", "stop", UNIT])
+            if not enabled:
+                run(["systemctl", "enable", UNIT])
+            if restart or not active:
+                run(["systemctl", "--no-block", "start", UNIT])
+        else:
+            if restart:
+                run(["systemctl", "restart", UNIT])
+            if not enabled or not active:
+                run(["systemctl", "enable", "--now", UNIT])
+            check_listener(run, port)
+        firewall_changed = firewall(run, port, enabled=True)
+        atomic_write(stamp, digest)
+        return restart or not enabled or not active or firewall_changed
+    except (OperationError, OSError):
+        stamp.unlink(missing_ok=True)
+        # Never put a revoked identity back into the daemon's peer list.
+        if changed and not revoking:
+            try:
+                if previous is None or "[[peers]]" not in previous:
+                    if previous is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        atomic_write(path, previous)
+                    run(["systemctl", "disable", "--now", UNIT])
+                    firewall(run, port, enabled=False)
+                else:
+                    atomic_write(path, previous)
+                    run(["systemctl", "restart", UNIT])
+                    check_listener(run, port)
+                    atomic_write(stamp, hashlib.sha256(previous.encode()).hexdigest())
+            except (OperationError, OSError) as recovery:
+                raise OperationError("Rosenpass activation and recovery failed. Check rosenpass.service.") from recovery
+        raise

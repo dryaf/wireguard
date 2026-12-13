@@ -1,0 +1,11 @@
+---
+- name: Install private DNS certificate automation
+  hosts: servers
+  become: true
+  gather_facts: false
+  serial: 1
+  tasks:
+    - name: Configure certificate renewal
+      ansible.builtin.import_role:
+        name: dnsfilter
+        tasks_from: renewal

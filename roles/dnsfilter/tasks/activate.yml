@@ -1,0 +1,75 @@
+---
+- name: Preserve existing configuration and service definition
+  ansible.builtin.copy:
+    src: "{{ item.item.path }}"
+    dest: "{{ dnsfilter_stage.path }}/previous-{{ item.item.name }}"
+    remote_src: true
+    mode: preserve
+  loop: "{{ dnsfilter_previous_files.results }}"
+  when: item.stat.exists
+
+- name: Record the start of live DNS changes
+  ansible.builtin.set_fact:
+    dnsfilter_live_changes: true
+
+- name: Install validated credentials under the DNS deployment lock
+  when: dnsfilter_admin_change | default(false)
+  block:
+    - name: Create the private HTTPS directory
+      ansible.builtin.file:
+        path: /etc/wireguard-dnsfilter/admin
+        state: directory
+        owner: root
+        group: '65532'
+        mode: '0750'
+
+    - name: Publish only the service's three credential files
+      ansible.builtin.copy:
+        src: "{{ dnsfilter_stage.path }}/{{ item }}"
+        dest: "/etc/wireguard-dnsfilter/admin/{{ item }}"
+        remote_src: true
+        owner: root
+        group: '65532'
+        mode: '0640'
+      loop: [admin.crt, admin.key, admin.hash]
+      register: dnsfilter_admin_install
+      no_log: true
+      diff: false
+
+- name: Activate the validated configuration
+  ansible.builtin.copy:
+    src: "{{ dnsfilter_stage.path }}/{{ 'bootstrap.yml' if dnsfilter_defer_web else 'config.yml' }}"
+    dest: /etc/wireguard-dnsfilter/config.yml
+    remote_src: true
+    owner: root
+    group: root
+    mode: '0444'
+  register: dnsfilter_config_install
+
+- name: Activate the managed container unit
+  ansible.builtin.copy:
+    src: "{{ dnsfilter_stage.path }}/unit"
+    dest: /etc/systemd/system/wireguard-dnsfilter.service
+    remote_src: true
+    owner: root
+    group: root
+    mode: '0644'
+  register: dnsfilter_unit_install
+
+- name: Record the service activation attempt
+  ansible.builtin.set_fact:
+    dnsfilter_activation_attempted: true
+
+- name: Start and enable the container with its private DNS port guard
+  ansible.builtin.systemd_service:
+    name: wireguard-dnsfilter
+    enabled: true
+    daemon_reload: true
+    state: "{{ 'restarted' if dnsfilter_config_install.changed or dnsfilter_unit_install.changed or dnsfilter_admin_install.changed | default(false) else 'started' }}"
+
+- name: Verify the running container over UDP and TCP
+  ansible.builtin.include_tasks: verify.yml
+
+- name: Mark successful DNS deployment
+  ansible.builtin.set_fact:
+    dnsfilter_succeeded: true

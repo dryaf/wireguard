@@ -312,6 +312,12 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((dns.RECOVERY / "pending/unit").read_bytes(), self.old_unit)
         self.assertTrue((dns.RECOVERY / "pending/image.tar").is_file())
 
+    def test_interrupted_renewal_blocks_image_changes(self):
+        (self.root / "renewal/pending").mkdir(parents=True)
+        with self.assertRaisesRegex(RuntimeError, "certificate rotation"):
+            self.command()
+        self.assertFalse(self.restarts)
+
     def test_interruption_blocks_new_deployments_even_after_reboot(self):
         self.failure = "interrupt"
         with self.assertRaises(KeyboardInterrupt):
@@ -370,9 +376,9 @@ class ReleaseTests(unittest.TestCase):
         root = self.root
         for path in ["Dockerfile", "templates", "filter_plugins"]:
             (root / path).symlink_to(ROOT / path)
-        (root / "tasks").mkdir()
+        (root / "roles/dnsfilter/tasks").mkdir(parents=True)
         (root / "library").mkdir()
-        for name in ("wireguard_dnsfilter.yml", "tasks/dnsfilter_release.yml"):
+        for name in ("wireguard_dnsfilter.yml", "roles/dnsfilter/tasks/release.yml"):
             data = (ROOT / name).read_text().replace("/etc/wireguard-dnsfilter/config.yml", str(dns.CONFIG))
             (root / name).write_text(data)
         module = (ROOT / "library/dnsfilter_release.py").read_text()

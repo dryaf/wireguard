@@ -81,12 +81,16 @@ class ActionModule(ActionBase):
                 source = next(value[4:] for value in mount.split(',') if value.startswith('src='))
                 checked = subprocess.run([task_vars['fixture_binary'], '-checkConfig', '-configFile', source], text=True, capture_output=True)
                 rc, stdout, stderr = checked.returncode, checked.stdout, checked.stderr
+            elif argv[:2] == ['podman', 'exec'] and argv[-2:] == ['-admin', 'list']:
+                stdout = '[{"name":"wg-hagezi-doh","enabled":true}]'
             elif argv[:2] == ['podman', 'exec']:
                 rc = 0 if state['healthy'] or state.get('foreign_dns') else 1
             elif argv[:2] == ['podman', 'ps']:
                 stdout = 'c' * 64 if state.get('orphan') else ''
             elif argv[0] == 'ip':
                 stdout = '[{"ifname":"wg0","addr_info":[{"local":"10.99.0.1"}]}]' if state.get('active_wg') else '[]'
+            elif argv[0] == 'systemctl' and argv[1] == 'is-active':
+                rc, stdout = 3, 'inactive'
             elif argv[0] == 'wg':
                 stdout = 'peer 10.99.0.2/32'
             elif argv[0] == 'ss':
@@ -123,7 +127,7 @@ class ActionModule(ActionBase):
 
 
 def run_tests(binary, scenarios=None):
-    scenarios = scenarios or ("guided", "guided_noop", "guided_rollback", "guided_bad_cert", "admin", "full_noop", "full", "failed_import", "web_busy", "success", "invalid_config", "failed_readiness", "foreign_dns", "first_install_failure",
+    scenarios = scenarios or ("guided", "guided_noop", "guided_rollback", "guided_bad_cert", "admin", "full_noop", "recovered", "resumed", "full", "failed_import", "web_busy", "success", "invalid_config", "failed_readiness", "foreign_dns", "first_install_failure",
                  "failed_vpn", "failed_rollback", "orphan_container", "foreign_service",
                  "stale_service_failure", "ports_in_use", "failed_vpn_rollback", "busy_deployment",
                  "preserve_policy", "update_ads", "update_noop", "update_invalid_config",
@@ -153,7 +157,7 @@ def run_tests(binary, scenarios=None):
                 previous = yaml.safe_load(previous)
                 previous.pop('resolver_anti_porn')
                 previous = yaml.safe_dump(previous)
-            existing_full = guided or scenario in ("admin", "full_noop")
+            existing_full = guided or scenario in ("admin", "full_noop", "recovered", "resumed")
             runtime = {}
             if existing_full:
                 from dnsfilter import runtime as runtime_settings
@@ -169,13 +173,13 @@ def run_tests(binary, scenarios=None):
                                     "-nodes", "-days", "1", "-subj", "/CN=" + domain, "-addext", "subjectAltName=DNS:" + domain,
                                     "-keyout", str(live / "privkey.pem"), "-out", str(live / "fullchain.pem")],
                                    check=True, capture_output=True)
-                if scenario == "guided_noop":
+                if scenario in ("guided_noop", "recovered", "resumed"):
                     from dnsfilter import setup_policy
                     original = yaml.safe_load(previous)
                     current = setup_policy(original, original, "10.99.0.2", "admin.example.test")
                     previous = yaml.safe_dump(current)
                     runtime = runtime_settings(current)
-                if scenario in ("admin", "guided_rollback", "guided_noop"):
+                if scenario in ("admin", "guided_rollback", "guided_noop", "recovered", "resumed"):
                     (directory / "admin").mkdir()
                     (directory / "admin").chmod(0o750)
                     for file in ("admin.hash", "admin.key", "admin.crt"):
@@ -199,6 +203,18 @@ def run_tests(binary, scenarios=None):
                 config.unlink()
                 unit.unlink()
                 state.update(running=False, enabled=False)
+            if scenario in ("recovered", "resumed"):
+                if scenario == "resumed":
+                    (directory / ".restore-config.yml").write_text(previous)
+                    bootstrap = yaml.safe_load(previous)
+                    bootstrap.pop("dashboard")
+                    config.chmod(0o600)
+                    config.write_text(yaml.safe_dump(bootstrap))
+                    config.chmod(0o444)
+                else:
+                    unit.unlink()
+                    state.update(running=False, enabled=False, active_wg=False)
+                (root / "wg0.conf").write_text("[Peer]\nAllowedIPs = 10.99.0.2/32\n")
             if scenario == "foreign_service":
                 state.update(running=True, enabled=True, foreign_service={"state": "running", "status": "enabled"})
             elif scenario == "stale_service_failure":
@@ -222,8 +238,8 @@ def run_tests(binary, scenarios=None):
             if scenario == "invalid_config":
                 (root / "templates/dnsfilter.yml.j2").write_text("listen_addr: 0.0.0.0:1053\nfilter_malware: true\n")
             (root / "Dockerfile").symlink_to(ROOT / "Dockerfile")
-            tasks_dir = root / "tasks"
-            tasks_dir.mkdir()
+            tasks_dir = root / "roles/dnsfilter/tasks"
+            tasks_dir.mkdir(parents=True)
             username = pwd.getpwuid(os.getuid()).pw_name
             groupname = grp.getgrgid(os.getgid()).gr_name
 
@@ -237,6 +253,7 @@ def run_tests(binary, scenarios=None):
                             .replace("stat.gid != 65532", f"stat.gid != {os.getgid()}")
                             .replace("/var/lib/wireguard-dnsfilter", str(root / "state"))
                             .replace("/etc/wireguard-dnsfilter", str(directory))
+                            .replace("/etc/wireguard/wg0.conf", str(root / "wg0.conf"))
                             .replace("/etc/systemd/system/wireguard-dnsfilter.service", str(unit))
                             .replace("/run/wireguard-dnsfilter/container-id", str(receipt))
                             .replace("/run/wireguard-dnsfilter-setup.lock", str(deployment_lock)))
@@ -258,9 +275,11 @@ def run_tests(binary, scenarios=None):
                     result["delay"] = 0
                 return result
 
-            for name in ("install_dnsfilter.yml", "verify_dnsfilter.yml", "rollback_dnsfilter.yml", "dnsfilter_status.yml", "dnsfilter_full.yml", "dnsfilter_dashboard.yml", "dnsfilter_admin.yml"):
-                data = yaml.safe_load((ROOT / "tasks" / name).read_text())
-                (tasks_dir / name).write_text(yaml.safe_dump(adapt(data), sort_keys=False))
+            for source in (ROOT / "roles/dnsfilter/tasks").glob("*.yml"):
+                if source.stem in {"renewal", "resolvers", "release"}:
+                    continue
+                data = yaml.safe_load(source.read_text())
+                (tasks_dir / source.name).write_text(yaml.safe_dump(adapt(data), sort_keys=False))
             main_play = yaml.safe_load((ROOT / "wireguard_server_setup.yml").read_text())[0]
             combined = next(task for task in main_play["tasks"] if "block" in task)
             combined = adapt(combined)
@@ -271,6 +290,8 @@ def run_tests(binary, scenarios=None):
                              wireguard_address="10.99.0.1/24", wireguard_setup_complete=False,
                              fixture_state=str(state_path), fixture_config=str(config), fixture_unit=str(unit),
                              fixture_receipt=str(receipt), fixture_binary=binary)
+            if scenario in ("recovered", "resumed"):
+                variables.update(wireguard_restore_target='localhost')
             if scenario == "admin":
                 variables.update(dnsfilter_admin_peer="10.99.0.2", dnsfilter_admin_hostname="admin.example.test")
             if existing_full or scenario in ('full', 'failed_import', 'web_busy', 'preserve_policy'):
@@ -293,14 +314,14 @@ def run_tests(binary, scenarios=None):
                 play['vars'].update(variables)
             else:
                 play = {"hosts": "localhost", "gather_facts": False, "vars": variables,
-                        "tasks": [{"ansible.builtin.include_tasks": "tasks/install_dnsfilter.yml"}, combined]}
+                        "tasks": [{"ansible.builtin.include_role": {"name": "dnsfilter"}}, combined]}
             playbook.write_text(yaml.safe_dump([play], sort_keys=False))
             extra = ['--check'] if scenario == 'update_check_mode' else []
             result = subprocess.run(["ansible-playbook", "-i", "localhost,", str(playbook), *extra], text=True, capture_output=True, timeout=90,
                                     env=dict(os.environ, ANSIBLE_ACTION_PLUGINS=str(plugins), ANSIBLE_FILTER_PLUGINS=str(ROOT / "filter_plugins")))
             output = result.stdout + result.stderr
             state = json.loads(state_path.read_text())
-            successes = {'guided', 'guided_noop', 'admin', 'full_noop', 'full', 'success', 'preserve_policy', 'update_ads', 'update_noop', 'status', 'status_failed', 'update_check_mode'}
+            successes = {'guided', 'guided_noop', 'admin', 'full_noop', 'recovered', 'resumed', 'full', 'success', 'preserve_policy', 'update_ads', 'update_noop', 'status', 'status_failed', 'update_check_mode'}
             assert (result.returncode == 0) == (scenario in successes), output
             if guided:
                 assert hashed not in output, output
@@ -325,12 +346,15 @@ def run_tests(binary, scenarios=None):
                 assert config.read_text() == previous and unit.read_bytes() == previous_unit, output
                 assert not state["starts"] and state["healthy"], output
                 assert all("-recoverLists" not in event[1].get("argv", []) for event in state["events"])
-            elif scenario == "full":
+            elif scenario in ("full", "recovered", "resumed"):
+                if scenario in ("recovered", "resumed"):
+                    assert " --admin 10.99.0.2" in unit.read_text()
+                    assert all("-recoverLists" not in event[1].get("argv", []) for event in state["events"])
                 policy = yaml.safe_load(config.read_text())
                 assert policy["blocklists"]["mode"] == "hybrid" and policy["filter_ads"] is True
                 assert policy["dashboard"]["listen_addr"] == "10.99.0.1:18081"
                 assert "dst=/var/lib/dnsfilter" in unit.read_text()
-                assert state["starts"] == 2 and state["healthy"], output
+                assert state["starts"] == (1 if scenario == "resumed" else 2) and state["healthy"], output
             elif scenario == "web_busy":
                 assert not config.exists() and not unit.exists() and not state["starts"], output
                 assert "Dashboard TCP port 18081 is already in use" in output, output

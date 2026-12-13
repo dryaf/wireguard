@@ -1,0 +1,115 @@
+---
+- name: Include HTTPS credentials in the DNS recovery transaction
+  when: dnsfilter_admin_change | default(false)
+  block:
+    - name: Inspect the credential directory without following links
+      ansible.builtin.stat:
+        path: /etc/wireguard-dnsfilter/admin
+        follow: false
+      register: dnsfilter_previous_admin
+
+    - name: Only use a private root-managed credential directory
+      ansible.builtin.assert:
+        that: >-
+          not dnsfilter_previous_admin.stat.exists or
+          (dnsfilter_previous_admin.stat.isdir and dnsfilter_previous_admin.stat.uid == 0
+           and dnsfilter_previous_admin.stat.gid == 65532 and dnsfilter_previous_admin.stat.mode == '0750')
+
+    - name: Track certificate, key and password hash alongside the configuration
+      ansible.builtin.set_fact:
+        dnsfilter_files: "{{ dnsfilter_files + [dict(name=item, path='/etc/wireguard-dnsfilter/admin/' ~ item)] }}"
+      loop: [admin.crt, admin.key, admin.hash]
+
+- name: Inspect previous DNS filter files without following links
+  ansible.builtin.stat:
+    path: "{{ item.path }}"
+    follow: false
+  loop: "{{ dnsfilter_files }}"
+  register: dnsfilter_previous_files
+
+- name: Require regular managed deployment files
+  ansible.builtin.assert:
+    that:
+      - not item.stat.exists or (item.stat.isreg and not item.stat.islnk)
+  loop: "{{ dnsfilter_previous_files.results }}"
+
+- name: Inspect existing service ownership
+  ansible.builtin.slurp:
+    src: /etc/systemd/system/wireguard-dnsfilter.service
+  when: dnsfilter_previous_files.results[1].stat.exists
+  register: dnsfilter_previous_unit
+
+- name: Refuse to replace an unrelated systemd service
+  ansible.builtin.assert:
+    that:
+      - "'Managed by the WireGuard project' in (dnsfilter_previous_unit.content | b64decode)"
+  when: dnsfilter_previous_files.results[1].stat.exists
+
+- name: Require an existing managed deployment for category changes
+  ansible.builtin.assert:
+    that:
+      - dnsfilter_previous_files.results[0].stat.exists
+      - dnsfilter_previous_files.results[1].stat.exists
+    fail_msg: 'Install DNS filtering first: DNSFILTER=yes make vpn-server-setup'
+  when: dnsfilter_update_only | default(false)
+
+- name: Read the saved policy under the deployment lock
+  ansible.builtin.slurp:
+    src: /etc/wireguard-dnsfilter/config.yml
+  register: dnsfilter_previous_config
+  when: dnsfilter_previous_files.results[0].stat.exists
+  no_log: true
+
+- name: Preserve previously selected filter flags on later setup runs
+  ansible.builtin.set_fact:
+    dnsfilter_saved_policy: "{{ dnsfilter_previous_config.content | b64decode | from_yaml | dnsfilter_validate_policy if dnsfilter_previous_files.results[0].stat.exists else {} }}"
+  no_log: true
+
+- name: Recover dashboard settings after an interrupted first start
+  when:
+    - wireguard_restore_target is defined
+    - dnsfilter_saved_policy.get('database', {}).get('enabled', false)
+    - "'dashboard' not in dnsfilter_saved_policy"
+  no_log: true
+  block:
+    - name: Read the original restored policy
+      ansible.builtin.slurp:
+        src: /etc/wireguard-dnsfilter/.restore-config.yml
+      register: dnsfilter_restore_config
+
+    - name: Use the full policy instead of the temporary listener configuration
+      ansible.builtin.set_fact:
+        dnsfilter_previous_config: "{{ dnsfilter_restore_config }}"
+        dnsfilter_saved_policy: "{{ dnsfilter_restore_config.content | b64decode | from_yaml | dnsfilter_validate_policy }}"
+
+- name: Read previous service state
+  ansible.builtin.service_facts:
+
+- name: Remember previous DNS filter state
+  ansible.builtin.set_fact:
+    dnsfilter_previous_service: "{{ ansible_facts.services.get('wireguard-dnsfilter.service', {}) }}"
+
+- name: Ignore stale systemd records for a removed unit
+  ansible.builtin.set_fact:
+    dnsfilter_previous_service: {}
+  when: dnsfilter_previous_service.status | default('') == 'not-found'
+
+- name: Refuse to shadow a service without a managed local unit
+  ansible.builtin.assert:
+    that:
+      - dnsfilter_previous_service | length == 0 or dnsfilter_previous_files.results[1].stat.exists
+    fail_msg: 'An existing wireguard-dnsfilter service has no managed local unit; it was left unchanged.'
+
+- name: Check reserved ports before the first installation
+  ansible.builtin.command:
+    argv: [ss, -H, -ntu, -a, '( sport = :1053 or sport = :18080 )']
+  register: dnsfilter_reserved_ports
+  changed_when: false
+  when: dnsfilter_previous_service.state | default('') != 'running'
+
+- name: Require free DNS filter ports
+  ansible.builtin.assert:
+    that:
+      - dnsfilter_reserved_ports.stdout | trim | length == 0
+    fail_msg: 'Ports 1053 and 18080 are already in use; existing listeners were left unchanged.'
+  when: dnsfilter_previous_service.state | default('') != 'running'

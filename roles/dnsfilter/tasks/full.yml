@@ -65,6 +65,19 @@
     or dnsfilter_admin_dir.stat.mode != '0750'
   when: dnsfilter_admin_ip | length > 0 and not dnsfilter_admin_change | default(false)
 
+- name: Read recovered peers before the first start on a replacement gateway
+  ansible.builtin.slurp:
+    src: /etc/wireguard/wg0.conf
+  register: recovered_peers
+  no_log: true
+  when: dnsfilter_admin_ip | length > 0 and wireguard_restore_target is defined
+
+- name: Require an enrolled administrator in the recovered registry
+  ansible.builtin.assert:
+    that: (dnsfilter_admin_ip ~ '/32') in (recovered_peers.content | b64decode | wireguard_peer_networks)
+  no_log: true
+  when: dnsfilter_admin_ip | length > 0 and wireguard_restore_target is defined
+
 - name: Require an enrolled administrator with a dedicated WireGuard address
   ansible.builtin.command:
     argv: [wg, show, wg0, allowed-ips]
@@ -72,7 +85,7 @@
   changed_when: false
   no_log: true
   failed_when: dnsfilter_peer_addresses.rc != 0 or (dnsfilter_admin_ip ~ '/32') not in dnsfilter_peer_addresses.stdout.split()
-  when: dnsfilter_admin_ip | length > 0 and (not dnsfilter_update_only | default(false) or dnsfilter_admin_change | default(false))
+  when: wireguard_restore_target is undefined and dnsfilter_admin_ip | length > 0 and (not dnsfilter_update_only | default(false) or dnsfilter_admin_change | default(false))
 
 - name: Check externally provisioned HTTPS credentials without reading them
   ansible.builtin.stat:
@@ -141,6 +154,15 @@
 - name: Confirm the binary recognized all managed listeners and storage
   ansible.builtin.assert:
     that: (dnsfilter_policy_check.stdout | from_json) == (dnsfilter_runtime_settings | combine({'listen_addr':'0.0.0.0:1053'}))
+
+- name: Preserve the recovered policy until dashboard activation succeeds
+  ansible.builtin.copy:
+    src: "{{ dnsfilter_stage.path }}/config.yml"
+    dest: /etc/wireguard-dnsfilter/.restore-config.yml
+    remote_src: true
+    mode: '0600'
+  when: wireguard_restore_target is defined and dnsfilter_defer_web
+  no_log: true
 
 - name: Stage DNS without web listeners while the gateway address is absent
   ansible.builtin.copy:

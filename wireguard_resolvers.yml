@@ -1,0 +1,14 @@
+---
+- name: Refresh or roll back encrypted DNS domains
+  hosts: servers
+  become: true
+  gather_facts: false
+  serial: 1
+  tasks:
+    - name: Validate the requested list operation
+      ansible.builtin.assert:
+        that: dnsfilter_resolver_action in ['refresh', 'rollback']
+    - name: Apply the resolver list operation
+      ansible.builtin.include_role:
+        name: dnsfilter
+        tasks_from: resolvers

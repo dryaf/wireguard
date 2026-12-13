@@ -42,11 +42,15 @@
         fail_msg: 'Install DNS filtering first: DNSFILTER=yes make vpn-server-setup'
 
     - name: Manage the DNS image independently of VPN setup
-      ansible.builtin.include_tasks: tasks/dnsfilter_release.yml
+      ansible.builtin.include_role:
+        name: dnsfilter
+        tasks_from: release
       when: dnsfilter_action in ['check-update', 'upgrade', 'rollback']
 
     - name: Apply a validated DNS change with DNS recovery
-      ansible.builtin.include_tasks: tasks/install_dnsfilter.yml
+      ansible.builtin.include_role:
+        name: dnsfilter
+        tasks_from: main
       vars:
         dnsfilter_update_only: true
         dnsfilter_admin_change: "{{ dnsfilter_action == 'admin-setup' }}"
@@ -70,5 +74,7 @@
       when: dnsfilter_action in ['update', 'admin-setup'] and ansible_check_mode
 
     - name: Show current service health, flags and counters
-      ansible.builtin.include_tasks: tasks/dnsfilter_status.yml
+      ansible.builtin.include_role:
+        name: dnsfilter
+        tasks_from: status
       when: dnsfilter_action in ['status', 'update', 'admin-setup']

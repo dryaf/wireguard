@@ -18,7 +18,8 @@ from jinja2 import Environment, FileSystemLoader
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "files"), str(ROOT / "filter_plugins")]
 
-from wireguard_manager import OperationError, WireGuardManager, atomic_write, sections
+from wireguard_config import atomic_write, sections
+from wireguard_manager import OperationError, WireGuardManager
 from wireguard_policy import split_peers, usable_key
 from wireguard_firewall import run_command
 from wireguard import FilterModule

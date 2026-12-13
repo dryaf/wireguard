@@ -1,0 +1,7 @@
+---
+- name: Limit recovery to the selected replacement gateway
+  ansible.builtin.assert:
+    that:
+      - ansible_play_hosts_all | length == 1
+      - inventory_hostname == wireguard_restore_target
+  when: wireguard_restore_target is defined

@@ -143,7 +143,7 @@ ENTRYPOINT ["python", "scripts/container_cli.py"]
 
 # The audit image does not contain project playbooks, tests or application sources.
 FROM python-deps AS dev
-COPY scripts/container_cli.py scripts/container_cli.py
+COPY scripts/container_cli.py scripts/gateway.py scripts/
 RUN python -m pip install --force-reinstall --require-hashes --only-binary=:all: -r locks/requirements-dev.lock \
     && python -m pip check
 USER ${WG_UID}:${WG_GID}
@@ -158,7 +158,7 @@ FROM network-tools AS network-tests
 COPY --from=controller /workspace /workspace
 COPY --from=controller /opt/collections /opt/collections
 RUN mkdir -p /usr/local/lib/wireguard-manager \
-    && cp files/wireguard_manager.py files/wireguard_update_only.py files/wireguard_policy.py files/wireguard_rosenpass.py files/wireguard_firewall.py filter_plugins/wireguard.py /usr/local/lib/wireguard-manager/ \
+    && cp files/wireguard_config.py files/wireguard_export.py files/wireguard_manager.py files/wireguard_update_only.py files/wireguard_policy.py files/wireguard_rosenpass.py files/wireguard_firewall.py filter_plugins/wireguard.py /usr/local/lib/wireguard-manager/ \
     && chmod 700 /usr/local/lib/wireguard-manager /usr/local/lib/wireguard-manager/*.py \
     && rm -rf /tmp/ansible /tmp/wireguard /tmp/cache
 

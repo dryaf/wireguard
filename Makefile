@@ -1,7 +1,18 @@
 .DEFAULT_GOAL := help
-.PHONY: check-ssh
-.PHONY: dnsfilter-admin-setup dnsfilter-check-update dnsfilter-upgrade dnsfilter-rollback dnsfilter-status dnsfilter-logs dnsfilter-monitor dnsfilter-enable-ads dnsfilter-disable-ads dnsfilter-enable-porn dnsfilter-disable-porn dnsfilter-enable-malware dnsfilter-disable-malware
-.PHONY: build init trust-host clean_known_hosts vpn-server-setup vpn-server-status vpn-firewall-setup server-hardening vpn-client-add vpn-client-qrcode vpn-client-remove vpn-client-list vpn-check vpn-debug vpn-monitor check-auto-upgrades enable-auto-upgrades disable-auto-upgrades test dnsfilter-test integration-test firewall-test syntax-check deps-lock deps-check audit osv-scan help
+controller_commands := build init trust-host check-ssh clean_known_hosts
+server_commands := server-hardening server-backup server-backup-verify server-restore \
+    check-auto-upgrades enable-auto-upgrades disable-auto-upgrades
+vpn_commands := vpn-server-setup vpn-server-status vpn-firewall-setup vpn-check vpn-debug vpn-monitor \
+    vpn-client-add vpn-client-qrcode vpn-client-remove vpn-client-list
+dns_commands := dnsfilter-admin-setup dnsfilter-check-update dnsfilter-upgrade dnsfilter-rollback \
+    dnsfilter-status dnsfilter-logs dnsfilter-monitor dnsfilter-update-resolvers dnsfilter-rollback-resolvers \
+    dnsfilter-renewal-setup dnsfilter-renew dnsfilter-renewal-disable \
+    dnsfilter-enable-ads dnsfilter-disable-ads dnsfilter-enable-porn dnsfilter-disable-porn \
+    dnsfilter-enable-malware dnsfilter-disable-malware
+development_commands := test dnsfilter-test integration-test firewall-test syntax-check deps-lock deps-check audit osv-scan
+container_commands := $(controller_commands) $(server_commands) $(vpn_commands) $(dns_commands) $(development_commands)
+
+.PHONY: $(container_commands) recovery-test help
 
 build: ## Build the pinned controller image
 init: ## Initialize inventory.ini
@@ -36,6 +47,9 @@ check-auto-upgrades: ## Check unattended-upgrades on the servers
 enable-auto-upgrades: ## Enable daily server auto-updates
 disable-auto-upgrades: ## Disable server auto-updates
 test: ## Run regression tests in a container without network or credentials
+recovery-test: ## Rehearse interrupted backup and restore on disposable local gateways
+	@./scripts/container test -p 'test_server_recovery.py'
+
 dnsfilter-test: ## Test DNS filtering, HTTPS, SQLite and deployment with isolated fixtures
 firewall-test: ## Test real Netfilter failure recovery in a disposable rootless container
 integration-test: ## Test native WireGuard, systemd and Netfilter in a disposable rootless container
@@ -45,7 +59,16 @@ deps-check: ## Check dependency lock consistency and installed Python packages
 audit: ## Check all locked Python dependencies for known vulnerabilities
 osv-scan: ## Scan Python locks and controller/dev/DNS images with pinned OSV; keep JSON reports
 
-build init trust-host check-ssh clean_known_hosts vpn-server-setup vpn-server-status vpn-firewall-setup server-hardening vpn-client-add vpn-client-qrcode vpn-client-remove vpn-client-list vpn-check vpn-debug vpn-monitor check-auto-upgrades enable-auto-upgrades disable-auto-upgrades test dnsfilter-test integration-test firewall-test syntax-check deps-lock deps-check audit osv-scan dnsfilter-admin-setup dnsfilter-check-update dnsfilter-upgrade dnsfilter-rollback dnsfilter-status dnsfilter-logs dnsfilter-monitor dnsfilter-enable-ads dnsfilter-disable-ads dnsfilter-enable-porn dnsfilter-disable-porn dnsfilter-enable-malware dnsfilter-disable-malware:
+dnsfilter-update-resolvers: ## Install or refresh encrypted DNS hostname protection (full mode)
+dnsfilter-rollback-resolvers: ## Revert the encrypted DNS list to its previous revision
+dnsfilter-renewal-setup: ## Enable automatic HTTPS renewal via INWX DNS-01
+dnsfilter-renew: ## Check the automatic certificate and renew when due
+dnsfilter-renewal-disable: ## Stop automatic renewal and remove stored INWX credentials
+server-backup: ## Save and verify encrypted VPN server state
+server-backup-verify: ## Verify an encrypted backup offline
+server-restore: ## Restore a verified backup to a fresh gateway or resume an interrupted restore
+
+$(container_commands):
 	@./scripts/container $@
 
 help: ## Show available commands (no container required)

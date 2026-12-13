@@ -48,5 +48,5 @@
   when: dnsfilter_previous_service | length > 0 and dnsfilter_activation_attempted
 
 - name: Verify the restored running DNS filter
-  ansible.builtin.include_tasks: verify_dnsfilter.yml
+  ansible.builtin.include_tasks: verify.yml
   when: dnsfilter_previous_service.state | default('') == 'running' and dnsfilter_activation_attempted

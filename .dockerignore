@@ -30,6 +30,11 @@ filter_plugins/**
 !templates/
 templates/**
 !templates/*.j2
+!roles/
+roles/**
+!roles/dnsfilter/
+!roles/dnsfilter/tasks/
+!roles/dnsfilter/tasks/*.yml
 !tasks/
 tasks/**
 !tasks/*.yml
@@ -52,3 +57,5 @@ tests/**
 !wireguard_disable_insecure_clients.yml
 !wireguard_rosenpass.yml
 !files/wg0-reload.conf
+!wireguard_resolvers.yml
+!wireguard_renewal.yml

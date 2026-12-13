@@ -39,13 +39,21 @@
     - Restart unattended-upgrades
 
 - name: Configure periodic updates
+  vars:
+    periodic: "{{ '1' if wireguard_restore_updates | default(true) else '0' }}"
   copy:
     dest: /etc/apt/apt.conf.d/20auto-upgrades
     content: |
-      APT::Periodic::Update-Package-Lists "1";
-      APT::Periodic::Download-Upgradeable-Packages "1";
-      APT::Periodic::Unattended-Upgrade "1";
+      APT::Periodic::Update-Package-Lists "{{ periodic }}";
+      APT::Periodic::Download-Upgradeable-Packages "{{ periodic }}";
+      APT::Periodic::Unattended-Upgrade "{{ periodic }}";
       APT::Periodic::AutocleanInterval "7";
+
+- name: Restore disabled unattended upgrades
+  ansible.builtin.systemd_service:
+    name: unattended-upgrades
+    state: stopped
+  when: not wireguard_restore_updates | default(true)
 
 - name: Create private staging directory for this setup run
   tempfile:

@@ -9,6 +9,9 @@
     dns_server: '1.1.1.1'
     dnsfilter_enabled: false
 
+  pre_tasks:
+    - ansible.builtin.import_tasks: tasks/validate_restore_target.yml
+
   tasks:
     - name: Validate platform and server settings
       ansible.builtin.import_tasks: tasks/validate_server_inputs.yml
@@ -62,13 +65,17 @@
 
     - name: Maintain the pinned release when Rosenpass peers are enrolled
       ansible.builtin.include_tasks: tasks/install_rosenpass.yml
-      when: (wireguard_policy.stdout | from_json).rosenpass_required
+      when: >-
+        (wireguard_policy.stdout | from_json).rosenpass_required or
+        (wireguard_restore_target is defined and rosenpass_port is defined)
 
     - name: Permit the confined firewall hook before deploying DNS or VPN changes
       ansible.builtin.import_tasks: tasks/configure_wireguard_apparmor.yml
 
     - name: Prepare optional DNS filtering before changing VPN routing
-      ansible.builtin.include_tasks: tasks/install_dnsfilter.yml
+      ansible.builtin.include_role:
+        name: dnsfilter
+        tasks_from: main
       when: dnsfilter_enabled
 
     - name: Initialize combined setup result
@@ -83,7 +90,9 @@
           ansible.builtin.set_fact:
             wireguard_setup_complete: true
         - name: Activate private web listeners on the new VPN address
-          ansible.builtin.include_tasks: tasks/dnsfilter_dashboard.yml
+          ansible.builtin.include_role:
+            name: dnsfilter
+            tasks_from: dashboard
           when: dnsfilter_enabled and dnsfilter_defer_web | default(false)
       rescue:
         - name: Remember the VPN setup error
@@ -93,7 +102,9 @@
           when: dnsfilter_enabled and dnsfilter_succeeded | default(false) and not wireguard_setup_complete
           block:
             - name: Roll back DNS after VPN failure
-              ansible.builtin.include_tasks: tasks/rollback_dnsfilter.yml
+              ansible.builtin.include_role:
+                name: dnsfilter
+                tasks_from: rollback
             - name: Mark completed DNS recovery
               ansible.builtin.set_fact:
                 dnsfilter_restored: true
@@ -122,8 +133,17 @@
             - dnsfilter_lock_acquired | default(false)
             - wireguard_setup_complete or dnsfilter_restored | default(false)
 
+    - name: Enforce resolver hostnames after the VPN and full DNS service are ready
+      ansible.builtin.include_role:
+        name: dnsfilter
+        tasks_from: resolvers
+      vars:
+        dnsfilter_resolver_action: ensure
+      when: dnsfilter_enabled and dnsfilter_full | default(false)
+
   handlers:
     - name: Restart unattended-upgrades
+      when: wireguard_restore_updates | default(true)
       systemd:
         name: unattended-upgrades
         state: restarted

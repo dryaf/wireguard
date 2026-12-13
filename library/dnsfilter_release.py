@@ -395,7 +395,63 @@ def keep_retry_target(target, current, template):
         publish_pending(retry, manifest, template)
 
 
+def select_candidate(params, installed, pending):
+    """Choose a pinned release or a verified recovery set without changing the service."""
+    if params["operation"] == "rollback":
+        sets = verified_sets()
+        require(pending.exists() or sets, f"No verified DNS recovery set in {RECOVERY}. Nothing changed.")
+        target = pending if pending.exists() else sets[0]
+        _, target_id, candidate = recovery_set(target, params["unit"])
+        message = f"Restore {target.name} with current config.yml. Expect a brief DNS restart."
+        if params.get("runtime"):
+            message += " Restore SQLite to its saved revision, including profiles, rules and statistics."
+    else:
+        candidate = pinned_release(params)
+        require(tuple(map(int, candidate[0][1:].split("."))) >= tuple(map(int, installed[0][1:].split("."))),
+                "The installed release is newer than this project pin. Use a current checkout or make dnsfilter-rollback.")
+        target = target_id = None
+        message = ("Build and test on the server while DNS keeps running, then briefly restart DNS. "
+                   "A cold build can take several minutes (60-minute build timeout).")
+        if installed == candidate:
+            message = "Already current. No build or restart needed."
+        elif params["operation"] == "check-update":
+            message = "Update available. Run make dnsfilter-upgrade."
+    return target, target_id, candidate, message
+
+
+def activate_with_rollback(params, candidate_unit, target_id, candidate, target, pending):
+    """Commit a verified switch or recover from the snapshot created immediately before it."""
+    runtime = params.get("runtime", {})
+    try:
+        activate(candidate_unit, target_id, params, target)
+        # A backwards clock adjustment must never rotate out the new backup.
+        last = max((int(path.name.split("-")[1]) for path in verified_sets()), default=0)
+        saved = RECOVERY / f"verified-{max(time.time_ns(), last + 1)}"
+        pending.rename(saved)
+    except Exception as failure:
+        try:
+            old_unit, old_id = restore_image(pending, params["unit"], runtime)
+            activate(old_unit, old_id, params, pending)
+        except Exception as error:
+            raise RuntimeError(f"Activation failed ({failure}). Automatic rollback failed ({error}). "
+                               f"Keep {pending} and {LOCK}. See DNS recovery in docs/OPERATIONS.md.") from error
+        discard_pending(pending)
+        sync(RECOVERY)
+        raise RuntimeError(f"Activation failed ({failure}). Previous DNS service restored and verified.") from failure
+    sync(RECOVERY)
+    message = (f"Activated {describe(candidate)}. Service, health, UDP and TCP verified. "
+               f"Previous release saved in {saved}. Use make dnsfilter-rollback to restore it.")
+    try:
+        for old in verified_sets()[2:]:
+            shutil.rmtree(old)
+    except OSError as error:
+        message += f" Cleanup incomplete. Inspect {RECOVERY}. {error}"
+    return dict(changed=True, message=message)
+
+
 def transaction(params, apply):
+    require(not (CONFIG.parent / "renewal/pending").exists(),
+            "Interrupted certificate rotation. Inspect renewal/pending before changing DNS.")
     private(CONFIG.parent)
     if RECOVERY.exists():
         private(RECOVERY)
@@ -408,25 +464,7 @@ def transaction(params, apply):
     current = unit_image(unit, params["unit"])
     state = service_state()
     installed = inspect_image(current)
-    if rollback:
-        sets = verified_sets()
-        require(pending.exists() or sets, f"No verified DNS recovery set in {RECOVERY}. Nothing changed.")
-        target = pending if pending.exists() else sets[0]
-        _, target_id, candidate = recovery_set(target, params["unit"])
-        message = f"Restore {target.name} with current config.yml. Expect a brief DNS restart."
-        if runtime:
-            message += " Restore SQLite to its saved revision, including profiles, rules and statistics."
-    else:
-        candidate = pinned_release(params)
-        require(tuple(map(int, candidate[0][1:].split("."))) >= tuple(map(int, installed[0][1:].split("."))),
-                "The installed release is newer than this project pin. Use a current checkout or make dnsfilter-rollback.")
-        target_id = None
-        message = ("Build and test on the server while DNS keeps running, then briefly restart DNS. "
-                   "A cold build can take several minutes (60-minute build timeout).")
-        if installed == candidate:
-            message = "Already current. No build or restart needed."
-        elif params["operation"] == "check-update":
-            message = "Update available. Run make dnsfilter-upgrade."
+    target, target_id, candidate, message = select_candidate(params, installed, pending)
     if state["ActiveState"] == "active" or RECEIPT.exists():
         if pending.exists():
             # A crash can land between the unit rename and the restart, in either direction.
@@ -466,7 +504,7 @@ def transaction(params, apply):
     if pending.exists():
         # An interrupted activation can leave systemd stopped or out of sync.
         # Never overwrite the original pending evidence with that partial state.
-        activate(candidate_unit, target_id, params, target if rollback else None)
+        activate(candidate_unit, target_id, params, target)
         discard_pending(pending)
         sync(RECOVERY)
         return dict(changed=True, message=f"Recovered {describe(candidate)}. Service, health, UDP and TCP verified.")
@@ -475,31 +513,7 @@ def transaction(params, apply):
     if not rollback:
         verify(current, runtime)
     snapshot(unit, current, installed, target_id, params)
-    try:
-        activate(candidate_unit, target_id, params, target if rollback else None)
-        # A backwards clock adjustment must never rotate out the new backup.
-        last = max((int(path.name.split("-")[1]) for path in verified_sets()), default=0)
-        saved = RECOVERY / f"verified-{max(time.time_ns(), last + 1)}"
-        pending.rename(saved)
-    except Exception as failure:
-        try:
-            old_unit, old_id = restore_image(pending, params["unit"], runtime)
-            activate(old_unit, old_id, params, pending)
-        except Exception as error:
-            raise RuntimeError(f"Activation failed ({failure}). Automatic rollback failed ({error}). "
-                               f"Keep {pending} and {LOCK}. See DNS recovery in docs/OPERATIONS.md.") from error
-        discard_pending(pending)
-        sync(RECOVERY)
-        raise RuntimeError(f"Activation failed ({failure}). Previous DNS service restored and verified.") from failure
-    sync(RECOVERY)
-    message = (f"Activated {describe(candidate)}. Service, health, UDP and TCP verified. "
-               f"Previous release saved in {saved}. Use make dnsfilter-rollback to restore it.")
-    try:
-        for old in verified_sets()[2:]:
-            shutil.rmtree(old)
-    except OSError as error:
-        message += f" Cleanup incomplete. Inspect {RECOVERY}. {error}"
-    return dict(changed=True, message=message)
+    return activate_with_rollback(params, candidate_unit, target_id, candidate, target, pending)
 
 
 def discard_pending(pending):

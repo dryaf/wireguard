@@ -4,6 +4,7 @@
   
   # --- PRE-TASKS: Prepare System ---
   pre_tasks:
+    - ansible.builtin.import_tasks: tasks/validate_restore_target.yml
     - name: Validate platform and ports before applying hardening roles
       ansible.builtin.assert:
         that:

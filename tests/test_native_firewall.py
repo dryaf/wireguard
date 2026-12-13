@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "files"), str(ROOT / "filter_plugins"), str(ROOT / "tests")]
 from test_manager import FakeSystem
 from wireguard_firewall import DNS_TAG, HELPER, OperationError, WireGuardFirewall, managed_policy, run_command
-from wireguard_manager import WireGuardManager, atomic_write
+from wireguard_config import atomic_write
+from wireguard_manager import WireGuardManager
 
 
 def run_tests(environment):

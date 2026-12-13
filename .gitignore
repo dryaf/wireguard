@@ -61,6 +61,7 @@ authorized_keys*
 /.ansible/
 /logs/
 /backups/
+*.wgbackup
 *.log
 *.log.*
 *.retry

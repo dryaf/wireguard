@@ -1,0 +1,62 @@
+---
+- name: Require a single selected gateway
+  ansible.builtin.assert:
+    that:
+      - ansible_play_hosts_all | length == 1
+      - inventory_hostname == renewal_target
+
+- name: Install the distribution ACME client and TLS checks
+  ansible.builtin.apt:
+    name: [lego, openssl, ca-certificates, python3-yaml]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Check that the packaged client has INWX support
+  ansible.builtin.command: /usr/bin/lego dnshelp -c inwx
+  changed_when: false
+
+- name: Install the renewal helper outside the DNS container mount
+  ansible.builtin.copy:
+    src: files/dnsfilter_renew.py
+    dest: /usr/local/lib/wireguard-manager/dnsfilter_renew.py
+    owner: root
+    group: root
+    mode: '0700'
+
+- name: Install the certificate renewal service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/wireguard-dnsfilter-renew.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Renew the WireGuard DNS dashboard certificate via INWX
+      After=network-online.target
+      Wants=network-online.target
+      ConditionPathExists=/etc/wireguard-dnsfilter/renewal/inwx.json
+
+      [Service]
+      Type=oneshot
+      UMask=0077
+      TimeoutStartSec=30min
+      ExecStart=/usr/local/lib/wireguard-manager/dnsfilter_renew.py renew
+
+- name: Install a persistent twice-daily certificate check
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/wireguard-dnsfilter-renew.timer
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Check the VPN dashboard certificate twice a day
+
+      [Timer]
+      OnCalendar=*-*-* 00,12:00:00
+      RandomizedDelaySec=1h
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+- name: Load the certificate timer
+  ansible.builtin.systemd_service:
+    daemon_reload: true

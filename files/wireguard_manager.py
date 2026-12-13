@@ -4,7 +4,6 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
-import io
 import ipaddress
 import json
 import os
@@ -12,87 +11,18 @@ import shutil
 import hashlib
 from pathlib import Path
 from string import Template
-import tempfile
 import time
-import zipfile
 
 import wireguard_rosenpass as rosenpass
+from wireguard_config import atomic_write, managed_block, one_value, read_config, sections
+from wireguard_export import export_profile
 from wireguard_policy import split_peers, validate_peers, usable_key, set_peer_protection, policy_findings, duplicated_psks
 from wireguard import (
-    wireguard_normalize_line, wireguard_peer_config,
+    wireguard_peer_config,
     wireguard_next_client_address, wireguard_peer_networks,
     wireguard_safe_client_name, wireguard_valid_client_name,
 )
 from wireguard_firewall import OperationError, WireGuardFirewall, managed_policy, run_command
-
-
-def read_config(path):
-    if path.is_symlink():
-        raise OperationError("Refusing to access a symlink in the WireGuard directory")
-    return path.read_text() if path.exists() else None
-
-
-def atomic_write(path, content):
-    """Persist a private file before exposing its new name to other operations."""
-    if path.is_symlink():
-        raise OperationError("Refusing to overwrite a symlink")
-    data = content.encode() if isinstance(content, str) else content
-    current = path.read_bytes() if path.exists() else None
-    if current == data:
-        path.chmod(0o600)
-        return False
-    fd, temporary = tempfile.mkstemp(prefix=".wireguard-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-    return True
-
-
-def sections(config):
-    result = []
-    current = None
-    for raw_line in config.splitlines():
-        line = wireguard_normalize_line(raw_line)
-        if not line:
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            current = {"section": line[1:-1].lower(), "values": {}}
-            result.append(current)
-        else:
-            key, separator, value = line.partition("=")
-            if current is None or not separator:
-                raise OperationError("Invalid WireGuard configuration")
-            current["values"].setdefault(key.lower(), []).append(value)
-    return result
-
-
-def one_value(section, key):
-    values = section["values"].get(key, [])
-    if len(values) != 1 or not values[0]:
-        raise OperationError(f"Expected exactly one {key} in the client configuration")
-    return values[0]
-
-
-def managed_block(config, name):
-    lines = config.splitlines(keepends=True)
-    starts = [i for i, line in enumerate(lines) if line.strip() == f"# BEGIN ANSIBLE MANAGED BLOCK FOR {name}"]
-    ends = [i for i, line in enumerate(lines) if line.strip() == f"# END ANSIBLE MANAGED BLOCK FOR {name}"]
-    if not starts and not ends:
-        return lines, None
-    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
-        raise OperationError("Incomplete or duplicate client management markers")
-    return lines, (starts[0], ends[0] + 1)
 
 
 class WireGuardManager:
@@ -230,10 +160,7 @@ class WireGuardManager:
         return peers
 
     def check_rosenpass_listener(self, port):
-        pid = self.run(["systemctl", "show", "--property=MainPID", "--value", rosenpass.UNIT]).strip()
-        if not pid.isdecimal():
-            raise OperationError("Cannot determine the Rosenpass service PID")
-        rosenpass.wait_ready(self.run, port, int(pid))
+        rosenpass.check_listener(self.run, port)
 
     def reconcile_service(self):
         """Upgrade a running installation without changing WireGuard or its peers."""
@@ -244,110 +171,11 @@ class WireGuardManager:
             return {"changed": self.reconcile_rosenpass(peers, revoking=True)}
 
     def reconcile_rosenpass(self, peers, *, activate=True, revoking=False, reloading=False):
-        required = any(p.mode == "rosenpass" for p in peers)
-        if not required and not (self.rp / "port").exists():
-            return False
-        rosenpass.check_service(self.run)
-        port = int(read_config(self.rp / "port"))
-        interface = sections(self.server_config())[0]["values"]
-        if not 1 <= port <= 65535 or port in (53, 1053, 18080) or str(port) in interface.get("listenport", []):
-            raise OperationError("Rosenpass requires a dedicated UDP port")
-        content = rosenpass.server_config(self.rp, peers, port)
-        path = self.rp / "server.toml"
-        stamp = self.rp / ".loaded"
-        state = rosenpass.service_state(self.run)
-        enabled = state.get("UnitFileState") == "enabled"
-        active = state.get("ActiveState") == "active"
-        if not required:
-            # Retain the identity and port for re-enrollment. No daemon or
-            # binary is needed to retire the last peer, even with wg0 down.
-            stamp.unlink(missing_ok=True)
-            changed = state.get("ActiveState") != "inactive" or state.get("UnitFileState") != "disabled"
-            try:
-                if changed:
-                    self.run(["systemctl", "disable", "--now", rosenpass.UNIT])
-            finally:
-                try:
-                    changed = rosenpass.firewall(self.run, port, enabled=False) or changed
-                finally:
-                    changed = atomic_write(path, content) or changed
-            return changed
-        digest = hashlib.sha256(content.encode()).hexdigest()
-        previous = read_config(path)
-        with tempfile.TemporaryDirectory(dir=self.rp) as directory:
-            candidate = Path(directory) / "server.toml"
-            atomic_write(candidate, content)
-            self.run(["rosenpass", "validate", str(candidate)])
-        changed = atomic_write(path, content)
-        if not activate:
-            stamp.unlink(missing_ok=True)
-            return changed
-        try:
-            restart = changed or read_config(stamp) != digest
-            if restart:
-                stamp.unlink(missing_ok=True)
-            if reloading:
-                # Rosenpass is ordered After=wg-quick. Stop the stale daemon
-                # synchronously, but let systemd start it after ExecReload exits.
-                # ExecStartPost verifies the new listener before it goes active.
-                if restart:
-                    self.run(["systemctl", "stop", rosenpass.UNIT])
-                if not enabled:
-                    self.run(["systemctl", "enable", rosenpass.UNIT])
-                if restart or not active:
-                    self.run(["systemctl", "--no-block", "start", rosenpass.UNIT])
-            else:
-                if restart:
-                    self.run(["systemctl", "restart", rosenpass.UNIT])
-                if not enabled or not active:
-                    self.run(["systemctl", "enable", "--now", rosenpass.UNIT])
-                self.check_rosenpass_listener(port)
-            firewall_changed = rosenpass.firewall(self.run, port, enabled=True)
-            atomic_write(stamp, digest)
-            return restart or not enabled or not active or firewall_changed
-        except (OperationError, OSError):
-            stamp.unlink(missing_ok=True)
-            # Never put a revoked identity back into the daemon's peer list.
-            if changed and not revoking:
-                try:
-                    if previous is None or "[[peers]]" not in previous:
-                        if previous is None:
-                            path.unlink(missing_ok=True)
-                        else:
-                            atomic_write(path, previous)
-                        self.run(["systemctl", "disable", "--now", rosenpass.UNIT])
-                        rosenpass.firewall(self.run, port, enabled=False)
-                    else:
-                        atomic_write(path, previous)
-                        self.run(["systemctl", "restart", rosenpass.UNIT])
-                        self.check_rosenpass_listener(port)
-                        atomic_write(stamp, hashlib.sha256(previous.encode()).hexdigest())
-                except (OperationError, OSError) as recovery:
-                    raise OperationError("Rosenpass activation and recovery failed. Check rosenpass.service.") from recovery
-            raise
+        return rosenpass.reconcile(self.rp, self.run, self.server_config(), peers, activate=activate,
+                                   revoking=revoking, reloading=reloading)
 
     def archive(self, name):
-        profile = self.directory / f"{name}.conf"
-        peer = split_peers(read_config(profile))[1][0]
-        files = {profile.name: profile}
-        if peer.mode == "rosenpass":
-            identity = self.rp / "clients" / name
-            files.update({f"rosenpass/{file}": identity / file for file in ("public", "secret", "client.toml")})
-            files["rosenpass/server-public"] = self.rp / "server" / "public"
-        else:
-            png = self.directory / f"{name}.png"
-            with tempfile.TemporaryDirectory(dir=self.directory) as stage:
-                image = Path(stage) / "qr.png"
-                self.run(["qrencode", "-t", "PNG", "-o", str(image), "-r", str(profile)])
-                atomic_write(png, image.read_bytes())
-            files[png.name] = png
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as archive:
-            for filename, path in files.items():
-                entry = zipfile.ZipInfo(filename)
-                entry.external_attr = 0o600 << 16
-                archive.writestr(entry, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
-        return atomic_write(self.directory / f"{name}.zip", buffer.getvalue())
+        return export_profile(self.directory, name, self.run)
 
     def qr(self, name):
         if not wireguard_safe_client_name(name):
