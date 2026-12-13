@@ -21,6 +21,31 @@ WEB_TAG = "wireguard-manager:dnsfilter-web"
 DNS_PORT = 1053
 HELPER = "/usr/local/lib/wireguard-manager/wireguard_firewall.py"
 
+# Dedicated public resolver IPv4 addresses only. Never include shared CDN ranges.
+# Keep the provider references in docs/OPERATIONS.md with this list.
+DOH_ADDRESSES = (
+    "1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0.3",  # Cloudflare
+    "8.8.8.8", "8.8.4.4",  # Google
+    "94.140.14.14", "94.140.15.15", "94.140.14.140", "94.140.14.141",
+    "94.140.14.15", "94.140.15.16",  # AdGuard
+    "9.9.9.9", "149.112.112.112", "9.9.9.10", "149.112.112.10",
+    "9.9.9.11", "149.112.112.11", "9.9.9.12", "149.112.112.12",  # Quad9
+)
+
+
+def dns_egress_rules():
+    # Only packets forwarded from peers traverse these rules. The host-network
+    # DNS service and list updater originate their own requests on OUTPUT.
+    rules = []
+    for protocol in ("tcp", "udp"):
+        reject = "tcp-reset" if protocol == "tcp" else "icmp-port-unreachable"
+        suffix = f"-m comment --comment {TAG} -j REJECT --reject-with {reject}"
+        match = f"-i wg0 -p {protocol} -m {protocol} --dport"
+        rules.append(f"-A FORWARD {match} 853 {suffix}")
+        for address in DOH_ADDRESSES:
+            rules.append(f"-A FORWARD -d {address}/32 {match} 443 {suffix}")
+    return rules
+
 
 class OperationError(Exception):
     pass
@@ -235,6 +260,30 @@ class WireGuardFirewall:
             ipv6 = self.clear(DNS_TAG, ipv6=True)
             return ipv4 or ipv6
 
+    def dns_egress_active(self):
+        # A preceding ACCEPT (including established flows) would bypass the
+        # restrictions, even when every managed rule is present.
+        lines = self.run(["iptables-save", "-t", "filter"]).splitlines()
+        forward = [line for line in lines if line.startswith("-A FORWARD ")]
+        expected = dns_egress_rules()
+        return [shlex.split(line) for line in forward[:len(expected)]] == [shlex.split(line) for line in expected]
+
+    def check_dns_egress(self):
+        if not self.dns_egress_active():
+            raise OperationError("VPN encrypted DNS restrictions are missing or out of order")
+        return False
+
+    def replace_owned(self, current, wanted):
+        # Commit removals and additions together per table. Put only the DNS
+        # rejects ahead of UFW, keeping our broad accepts behind admin policy.
+        changes = {}
+        for table, lines in wanted.items():
+            changes[table] = [line.replace("-A ", "-D ", 1) for line in current[table]]
+            guards = [line for line in lines if " -j REJECT " in line]
+            changes[table].extend(line.replace("-A FORWARD ", "-I FORWARD 1 ", 1) for line in reversed(guards))
+            changes[table].extend(line for line in lines if " -j REJECT " not in line)
+        self.restore(changes)
+
     def up(self, dns, wan, dns_port=53):
         dns = wireguard_ipv4(dns)
         dns_port = wireguard_number(dns_port, 1, 65535)
@@ -246,6 +295,7 @@ class WireGuardFirewall:
         comment = f"-m comment --comment {TAG}"
         wanted = {
             "filter": [
+                *(dns_egress_rules() if dns_port == DNS_PORT else []),
                 f"-A FORWARD -s {subnet} -i wg0 -o {wan} {comment} -j ACCEPT",
                 f"-A FORWARD -d {subnet} -i {wan} -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED {comment} -j ACCEPT",
             ],
@@ -257,14 +307,16 @@ class WireGuardFirewall:
         with self.locked():
             current = self.owned_rules()
             normalize = lambda rules: {table: Counter(tuple(shlex.split(line)) for line in lines) for table, lines in rules.items()}
-            if normalize(current) == normalize(wanted):
+            if normalize(current) == normalize(wanted) and (dns_port != DNS_PORT or self.dns_egress_active()):
                 return False
-            self.clear()
             try:
-                self.restore(wanted)
+                self.replace_owned(current, wanted)
+                if dns_port == DNS_PORT:
+                    self.check_dns_egress()
             except (OperationError, OSError) as error:
                 try:
-                    self.clear()
+                    # The filter table may already have committed before a NAT failure.
+                    self.replace_owned(self.owned_rules(), current)
                 except (OperationError, OSError) as cleanup:
                     raise OperationError("WireGuard firewall update and cleanup failed") from cleanup
                 raise error
@@ -281,6 +333,7 @@ if __name__ == "__main__":
     up.add_argument("--dns-port", type=int, default=53)
     commands.add_parser("down")
     commands.add_parser("check")
+    commands.add_parser("check-dns-egress")
     commands.add_parser("refresh")
     web = commands.add_parser("protect-web")
     web.add_argument("--gateway", required=True)

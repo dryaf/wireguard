@@ -125,6 +125,12 @@ class Diagnostics:
                 self.report("PASS" if wan == configured_wan else "FAIL", "Hook WAN interface",
                             f"configured={configured_wan}, current Internet route={wan}",
                             "" if wan == configured_wan else "Update the PostUp WAN interface and restore its NAT rule.")
+            if port == 1053:
+                rc, _, err = self.run(["/usr/local/lib/wireguard-manager/wireguard_firewall.py", "check-dns-egress"])
+                self.report("PASS" if rc == 0 else "FAIL", "VPN encrypted DNS restrictions",
+                            "TCP/UDP 853 and known resolver addresses on 443 precede forwarding allows"
+                            if rc == 0 else (err or "Could not verify the installed rules"),
+                            "" if rc == 0 else "Run make vpn-firewall-setup to update the helper and refresh the rules.")
             tag = ["-m", "comment", "--comment", "wireguard-manager:wg0"]
             rules = [
                 ("VPN forwarding rule", "filter", "FORWARD", ["-s", subnet, "-i", "wg0", "-o", egress, *tag, "-j", "ACCEPT"]),

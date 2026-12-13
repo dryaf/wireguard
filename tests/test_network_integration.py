@@ -463,7 +463,7 @@ assert not any(module.match_whitelist_string(pattern, origin) for pattern in pat
     # Upgrade a running legacy hook with a source-unrestricted masquerade.
     config = Path("/etc/wireguard/wg0.conf")
     helper = "/usr/local/lib/wireguard-manager/wireguard_firewall.py"
-    atomic_write(config, f"[Interface]\nPostUp = {helper} up --dns 1.1.1.1 --wan auto\nPostDown = {helper} down\n")
+    atomic_write(config, f"[Interface]\nPostUp = {helper} up --dns 10.77.0.1 --wan auto --dns-port 1053\nPostDown = {helper} down\n")
     run_command(["ip", "link", "add", "wg0", "type", "dummy"])
     run_command(["ip", "address", "add", "10.77.0.1/24", "dev", "wg0"])
     run_command(["iptables", "-t", "nat", "-A", "POSTROUTING", "-o", "wan0", "-m", "comment",
@@ -488,7 +488,9 @@ assert not any(module.match_whitelist_string(pattern, origin) for pattern in pat
         assert "ufw allow 9999/udp" not in run_command(["ufw", "show", "added"])
         masquerades = [line for line in rules["nat"] if "-j MASQUERADE" in line]
         assert len(masquerades) == 1 and "-s 10.77.0.0/24 " in masquerades[0], masquerades
-        assert len(rules["filter"]) == 2 and all("10.77.0.0/24" in line for line in rules["filter"])
+        accepts = [line for line in rules["filter"] if "-j ACCEPT" in line]
+        assert len(accepts) == 2 and all("10.77.0.0/24" in line for line in accepts)
+        assert WireGuardManager(config.parent).firewall.dns_egress_active()
         for executable, chain in (("iptables-save", "ufw-before-input"), ("ip6tables-save", "ufw6-before-input")):
             rules = run_command([executable, "-t", "filter"]).splitlines()
             assert any(line.startswith(":FORWARD DROP ") for line in rules), executable

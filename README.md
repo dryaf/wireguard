@@ -334,9 +334,16 @@ dig @10.99.0.1 nudity.testcategory.com A +short
 The first three queries must return `0.0.0.0`; the last must return a different address.
 These are [harmless Cloudflare test domains](https://developers.cloudflare.com/1.1.1.1/setup/#test-1111-for-families).
 An empty response or timeout does not count as a successful test.
-Disable browser “Secure DNS”/DNS-over-HTTPS and device “Private DNS”/DNS-over-TLS if
-all DNS queries should use this filter. Port-53 redirection cannot reliably intercept
-these encrypted alternatives.
+With dnsfilter enabled, the server also rejects forwarded VPN traffic on TCP and
+UDP 853 and on TCP and UDP 443 to 22 known resolver IPv4 addresses. The server
+can still query Cloudflare and AdGuard. Other HTTPS destinations remain available.
+On an existing filtered VPN, run `make vpn-firewall-setup` to install these rules
+and `make vpn-check` to verify them. See [encrypted DNS restrictions](docs/OPERATIONS.md#encrypted-dns-restrictions)
+for coverage and testing.
+
+Disable browser Secure DNS and device Private DNS if all queries should use the
+VPN resolver. Apps requiring a blocked resolver may lose DNS access. Unlisted
+resolvers, custom ports and traffic outside the tunnel can bypass these rules.
 
 Generated profiles route IPv4 and IPv6 into the tunnel. This server provides IPv4
 Internet access; IPv6 Internet traffic is blocked inside the tunnel. Protection when

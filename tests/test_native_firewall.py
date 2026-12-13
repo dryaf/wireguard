@@ -148,7 +148,25 @@ sys.exit(result.returncode)
         print("PASS: real Netfilter idempotence and unrelated-rule preservation")
 
         run_command(["iptables", "-I", "INPUT", "1", "-p", "udp", "--dport", "1053", "-j", "ACCEPT"])
+        run_command(["iptables", "-I", "FORWARD", "1", "-i", "wg0", "-j", "ACCEPT"])
+        output_before = run_command(["iptables", "-S", "OUTPUT"])
         assert firewall.up("10.99.0.1", "wan0", 1053)
+        assert firewall.up("10.99.0.1", "wan0", 1053) is False
+        assert json.loads(run_command([HELPER, "check-dns-egress"]))["ok"]
+        for protocol in ("tcp", "udp"):
+            for address in ("1.1.1.2", "94.140.14.14", "8.8.8.8", "9.9.9.9"):
+                assert any(f"-d {address}/32 -i wg0 -p {protocol} " in rule and "--dport 443 " in rule
+                           and "-j REJECT" in rule for rule in firewall.owned_rules()["filter"])
+        assert run_command(["iptables", "-S", "OUTPUT"]) == output_before
+        run_command(["iptables", "-I", "FORWARD", "1", "-i", "wg0", "-j", "ACCEPT"])
+        assert not firewall.dns_egress_active()
+        assert firewall.up("10.99.0.1", "wan0", 1053)
+        assert firewall.dns_egress_active()
+        assert firewall.up("1.1.1.1", "wan0")
+        assert not firewall.dns_egress_active()
+        assert not any("REJECT" in rule for rule in firewall.owned_rules()["filter"])
+        assert firewall.up("10.99.0.1", "wan0", 1053)
+        print("PASS: VPN DNS restrictions precede existing accepts, survive repair and leave server OUTPUT unchanged")
         assert firewall.protect_dns() is False
         for executable in ("iptables-save", "ip6tables-save"):
             inputs = [line for line in run_command([executable, "-t", "filter"]).splitlines() if line.startswith("-A INPUT ")]
@@ -158,6 +176,9 @@ sys.exit(result.returncode)
         for protocol in ("udp", "tcp"):
             assert any(f"-p {protocol}" in line and "--dport 53" in line and "--to-destination 10.99.0.1:1053" in line for line in redirects.splitlines())
         firewall.down()
+        assert not firewall.dns_egress_active()
+        for _ in range(2):
+            run_command(["iptables", "-D", "FORWARD", "-i", "wg0", "-j", "ACCEPT"])
         assert len(firewall.owned_rules(DNS_TAG)["filter"]) == 6
         assert firewall.unprotect_dns()
         run_command(["iptables", "-D", "INPUT", "-p", "udp", "--dport", "1053", "-j", "ACCEPT"])

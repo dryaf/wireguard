@@ -5,10 +5,11 @@ import shlex
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "files"), str(ROOT / "filter_plugins")]
-from wireguard_firewall import HELPER, OperationError, WireGuardFirewall, managed_policy
+from wireguard_firewall import DOH_ADDRESSES, HELPER, OperationError, WireGuardFirewall, managed_policy
 
 
 class RoutingFirewallTests(unittest.TestCase):
@@ -39,12 +40,51 @@ class RoutingFirewallTests(unittest.TestCase):
                     table = line[1:]
                 elif line.startswith("-A "):
                     self.rules[table].append(line)
+                elif line.startswith("-I FORWARD 1 "):
+                    self.rules[table].insert(0, line.replace("-I FORWARD 1 ", "-A FORWARD ", 1))
                 elif line.startswith("-D "):
                     rule = shlex.split(line.replace("-D ", "-A ", 1))
                     existing = next(value for value in self.rules[table] if shlex.split(value) == rule)
                     self.rules[table].remove(existing)
             return ""
         raise AssertionError(f"Unexpected command {argv}")
+
+    def test_only_filtered_peers_get_dedicated_resolver_restrictions(self):
+        with patch.object(self.firewall, "protect_dns"):
+            self.firewall.up("10.99.0.1", "eth0", 1053)
+            self.assertFalse(self.firewall.up("10.99.0.1", "eth0", 1053))
+        denied = set()
+        for line in self.rules["filter"]:
+            if "-j REJECT" in line:
+                fields = shlex.split(line)
+                rule = dict(zip(fields[::2], fields[1::2]))
+                self.assertEqual((rule["-A"], rule["-i"]), ("FORWARD", "wg0"))
+                denied.add((rule["-p"], rule["--dport"], rule.get("-d")))
+        for protocol in ("tcp", "udp"):
+            self.assertIn((protocol, "853", None), denied)
+            self.assertEqual({addr for proto, port, addr in denied if proto == protocol and port == "443"},
+                             {address + "/32" for address in DOH_ADDRESSES})
+        self.assertEqual(len(denied), 2 * (1 + len(DOH_ADDRESSES)))
+        self.assertNotIn("203.0.113.1", DOH_ADDRESSES)
+        self.assertTrue(self.firewall.up("1.1.1.1", "eth0"))
+        self.assertFalse(any("REJECT" in line for line in self.rules["filter"]))
+
+    def test_failed_live_change_restores_previous_dns_restrictions(self):
+        with patch.object(self.firewall, "protect_dns"):
+            self.firewall.up("10.99.0.1", "eth0", 1053)
+        previous = self.firewall.owned_rules()
+
+        def fail_after_filter(argv, stdin=None):
+            if stdin and "--to-destination 8.8.8.8:53" in stdin:
+                self.runner(argv, stdin.split("*nat")[0])
+                raise OperationError("NAT failure")
+            return self.runner(argv, stdin)
+
+        self.firewall.run = fail_after_filter
+        with self.assertRaisesRegex(OperationError, "NAT failure"):
+            self.firewall.up("8.8.8.8", "eth0")
+        self.assertEqual(self.firewall.owned_rules(), previous)
+        self.assertTrue(self.firewall.dns_egress_active())
 
     def test_interface_change_reconciles_nat_without_editing_the_saved_hook(self):
         config = f"[Interface]\nPostUp = {HELPER} up --dns 1.1.1.1 --wan auto\nPostDown = {HELPER} down\n"

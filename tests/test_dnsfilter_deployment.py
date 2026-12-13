@@ -104,6 +104,8 @@ class ActionModule(ActionBase):
                 stdout = '-A PREROUTING -i wg0 -p udp --dport 53 -m comment --comment wireguard-manager:wg0 -j DNAT --to-destination 10.99.0.1:1053'
             elif argv[-1] == 'unprotect-dns':
                 stdout = '{"ok": true, "changed": true}'
+            elif argv[-1] == 'check-dns-egress':
+                rc = 1 if state.get('missing_egress_rules') else 0
             else:
                 raise AssertionError('Unexpected fixture command: ' + repr(argv))
             result.update(rc=rc, stdout=stdout, stderr=stderr, failed=rc != 0)
@@ -206,7 +208,7 @@ def run_tests(binary, scenarios=None):
                 unit.unlink()
                 state.update(running=False, enabled=False)
             elif scenario == 'status_failed':
-                state.update(running=False, healthy=False)
+                state.update(running=False, healthy=False, missing_egress_rules=True)
             if state['running']:
                 receipt.parent.mkdir(parents=True, exist_ok=True)
                 receipt.write_text('a' * 64)
@@ -350,6 +352,8 @@ def run_tests(binary, scenarios=None):
                 assert state['starts'] == 0, output
                 if scenario in {'status', 'status_failed'}:
                     assert 'changed=0' in output, output
+                    expected = 'unverified or inactive' if scenario == 'status_failed' else 'TCP/UDP 853'
+                    assert 'vpn_encrypted_dns_restrictions' in output and expected in output, output
                 if scenario == 'status_failed':
                     assert '"healthy": false' in output and 'unavailable' in output, output
                 else:

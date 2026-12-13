@@ -45,6 +45,14 @@
   changed_when: false
   check_mode: false
 
+- name: Check client restrictions on encrypted DNS without changing rules
+  ansible.builtin.command:
+    argv: [/usr/local/lib/wireguard-manager/wireguard_firewall.py, check-dns-egress]
+  register: dnsfilter_egress_check
+  failed_when: false
+  changed_when: false
+  check_mode: false
+
 - name: Report DNS filter status
   ansible.builtin.debug:
     msg:
@@ -63,6 +71,7 @@
       primary_resolver: "{{ 'resolver_anti_porn' if dnsfilter_status_policy.get('filter_porn', false) else ('resolver_anti_malware' if dnsfilter_status_policy.get('filter_malware', false) else 'resolver_unfiltered') }}"
       counters: "{{ dnsfilter_status_metrics.json | default('unavailable') if dnsfilter_status_metrics.status | default(-1) == 200 else 'unavailable' }}"
       vpn_dns_redirect_rules: "{{ dnsfilter_status_routes.stdout_lines | default([]) | select('search', 'wireguard-manager:wg0') | select('search', ':1053') | list if dnsfilter_status_routes.rc == 0 else ['unavailable'] }}"
+      vpn_encrypted_dns_restrictions: "{{ 'TCP/UDP 853 and known resolver IPs on TCP/UDP 443' if dnsfilter_egress_check.rc | default(1) == 0 else 'unverified or inactive, check make vpn-check' }}"
       notes:
         - 'An empty redirect list means this output does not confirm that VPN clients use the filter.'
         - 'Cloudflare adult filtering also blocks malware. AdGuard can also block unsafe domains; disabling one flag does not override another upstream policy.'

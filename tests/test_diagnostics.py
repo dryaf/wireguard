@@ -71,6 +71,7 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("[PASS] Internet masquerade rule", report)
         self.assertIn("[PASS] DNS redirect (udp)", report)
         self.assertIn("[PASS] DNS redirect (tcp)", report)
+        self.assertNotIn("VPN encrypted DNS restrictions", report)
         self.assertIn("1/1 peers", report)
         self.assertNotIn("DO_NOT_PRINT", report)
         self.assertNotIn("dump", [value for command in self.commands for value in command])
@@ -171,7 +172,18 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("[FAIL] DNS filter service", report)
         self.assertIn("[FAIL] DNS filter local health", report)
+        self.assertIn("[PASS] VPN encrypted DNS restrictions", report)
         self.assertIn("Client handshakes", report)
+
+    def test_encrypted_dns_rule_drift_is_a_failure(self):
+        helper = "/usr/local/lib/wireguard-manager/wireguard_firewall.py"
+        self.overrides[(helper, "check-dns-egress")] = (1, "", "wrong order")
+        probe = diagnostics.Diagnostics(root=self.root, runner=self.runner)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            probe.firewall(("10.99.0.1", "ens3", 1053), "ens3", "10.99.0.0/24")
+        self.assertEqual(probe.failures, 1)
+        self.assertIn("[FAIL] VPN encrypted DNS restrictions: wrong order", output.getvalue())
 
     def test_missing_tools_and_timeouts_are_bounded_results(self):
         for error, expected in ((FileNotFoundError(), 127), (subprocess.TimeoutExpired("iptables", 12), 126)):
