@@ -443,6 +443,17 @@ class WireGuardManager:
         block = set_peer_protection(block, pqc_mode, server_psk)
         return profile, block, config_changed
 
+    def reserve_dns_addresses(self, removed):
+        # Dashboard history, administration and persisted profiles use tunnel
+        # IPs as identities. Do not silently transfer them to a new device.
+        if not Path("/var/lib/wireguard-dnsfilter").is_dir():
+            return
+        path = self.directory / ".dnsfilter-reserved"
+        networks = set((read_config(path) or "").splitlines())
+        networks.update(wireguard_peer_networks(removed))
+        if networks:
+            atomic_write(path, "".join(f"{n}\n" for n in sorted(networks)))
+
     def add(self, name, profile_template, pqc_mode, rotate_psk=False, rosenpass_port=9999):
         if pqc_mode not in ("psk", "rosenpass") or (rotate_psk and pqc_mode != "psk"):
             raise OperationError("Choose psk or rosenpass. Static PSK rotation requires psk mode.")
@@ -468,6 +479,7 @@ class WireGuardManager:
                     raise OperationError("Client peer exists but its private profile is missing; restore the profile or remove the client first")
                 if not wireguard_valid_client_name(name):
                     raise OperationError("New client names must be valid interface names of at most 15 characters")
+                occupied.extend((read_config(self.directory / ".dnsfilter-reserved") or "").splitlines())
                 address = wireguard_next_client_address(str(gateway), occupied)
                 private_key = self.run(["wg", "genkey"]).strip()
                 public_key = self.run(["wg", "pubkey"], stdin=private_key).strip()
@@ -571,6 +583,8 @@ class WireGuardManager:
             # was already lost. Otherwise a retry cannot detect an unmanaged copy.
             atomic_write(pending_path, json.dumps({"public_key": public_key}))
             self.pending_enrollment(public_key).unlink(missing_ok=True)
+            if span:
+                self.reserve_dns_addresses("".join(lines[span[0]:span[1]]))
             changed = atomic_write(self.config_path, updated)
             # Reconcile on every retry; keep recovery files until revocation succeeds.
             running = "wg0" in self.run(["wg", "show", "interfaces"]).split()
@@ -615,6 +629,7 @@ class WireGuardManager:
                 atomic_write(pending, json.dumps(sorted(targets)))
                 for key in targets:
                     self.pending_enrollment(key).unlink(missing_ok=True)
+                self.reserve_dns_addresses("".join(peer.text for peer in peers if peer.key in targets))
                 retained = [peer for peer in peers if peer.key not in targets]
                 atomic_write(self.config_path, interface + "".join(peer.text for peer in retained))
                 try:

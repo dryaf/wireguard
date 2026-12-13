@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import yaml
 from test_dnsfilter import ROOT, templates, container_cli
-from dnsfilter import recipe_hash, stateless
+from dnsfilter import recipe_hash, runtime
 
 sys.path.insert(0, str(ROOT / "library"))
 import dnsfilter_release as dns
@@ -23,7 +23,7 @@ from dnsfilter_release import run as real_run
 OLD = dns.image_id(dns.digest(b"old"))
 NEW = dns.image_id(dns.digest(b"new"))
 CID = "c" * 64
-REV = "b8376953961eab24867aa348cc2815d1ee8c23e4"
+REV = "ce31607b692053742745d29cb282612fbd72ab7b"
 
 
 class ReleaseTests(unittest.TestCase):
@@ -42,7 +42,7 @@ class ReleaseTests(unittest.TestCase):
         self.recipe = (ROOT / "Dockerfile").read_text()
         self.built_recipe = recipe_hash(self.recipe)
         self.template = templates().get_template("wireguard-dnsfilter.service.j2").render(dnsfilter_image_id="IMAGE_ID")
-        config = templates().get_template("dnsfilter.yml.j2").render(wireguard_address="10.44.8.1/22",
+        config = templates().get_template("dnsfilter.yml.j2").render(dnsfilter_full=False, wireguard_address="10.44.8.1/22",
                                                                    dnsfilter_block_ads=True)
         self.config = config.replace("whitelist: []", "whitelist: [keep.example] # preserve comments").encode()
         dns.CONFIG.write_bytes(self.config)
@@ -55,6 +55,7 @@ class ReleaseTests(unittest.TestCase):
         self.events = []
         self.failure = ""
         self.restarts = []
+        self.runtime = {}
 
     def enable(self, mock):
         self.addCleanup(mock.stop)
@@ -71,7 +72,7 @@ class ReleaseTests(unittest.TestCase):
             image = args[-1]
             labels = {"org.opencontainers.image.source": dns.SOURCE, "org.opencontainers.image.revision": dns.LEGACY}
             if image == NEW:
-                labels.update({"org.opencontainers.image.version": "v0.9.1", "org.opencontainers.image.revision": REV,
+                labels.update({"org.opencontainers.image.version": "v1.0.0", "org.opencontainers.image.revision": REV,
                                dns.RECIPE_LABEL: self.built_recipe})
             elif self.previous_version == "v0.9.0":
                 labels.update({"org.opencontainers.image.version": self.previous_version,
@@ -86,8 +87,11 @@ class ReleaseTests(unittest.TestCase):
                                     Config=dict(Labels={"io.dryaf.wireguard.dnsfilter": "managed"}))])
         if args[0] == "ss":
             pid = 456 if self.failure == "socket" and self.live == NEW else 123
+            sockets = [("udp", "*:1053"), ("tcp", "*:1053"), ("tcp", "127.0.0.1:18080")]
+            if self.runtime:
+                sockets.append(("tcp", self.runtime["dashboard_addr"]))
             return "\n".join(f"{proto} LISTEN 0 0 {addr} *:* users:((dns,pid={pid},fd=3))"
-                             for proto, addr in (("udp", "*:1053"), ("tcp", "*:1053"), ("tcp", "127.0.0.1:18080")))
+                             for proto, addr in sockets)
         if args[0] == "ip":
             return json.dumps([dict(flags=["UP"], addr_info=[dict(local="10.44.8.1", prefixlen=22)])])
         if args[0] == "iptables":
@@ -109,7 +113,16 @@ class ReleaseTests(unittest.TestCase):
                 self.assertIn("-checkConfig", args)  # v0.1.0 lacks -checkPolicy
             if NEW in args and self.failure == "invalid":
                 raise RuntimeError("invalid configuration")
-            return '{"listen_addr":"0.0.0.0:1053"}'
+            if "-backupDatabase" in args:
+                self.assertEqual(self.events[-2][:2], ("systemctl", "stop"))
+                if self.failure == "backup":
+                    raise RuntimeError("SQLite backup failed")
+                output = next(a.split("src=")[1].split(",")[0] for a in args if a.endswith(",dst=/backup"))
+                (Path(output) / "dnsfilter.db").write_bytes((dns.DATA / "dnsfilter.db").read_bytes())
+                return ""
+            if self.runtime:
+                self.assertTrue(any(a.endswith("dst=/var/lib/dnsfilter,readonly") for a in args))
+            return json.dumps(dict(self.runtime, listen_addr="0.0.0.0:1053"))
         elif cmd == ("podman", "exec"):
             self.assertEqual(args[2:], (CID, "/dns-filter", "-checkDNS", "127.0.0.1:1053"))
             if self.live == NEW and self.failure in ("probe", "rollback"):
@@ -128,27 +141,72 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue((dns.RECOVERY / "pending/manifest.json").is_file())
             self.live = dns.unit_image(dns.UNIT.read_bytes(), self.template)
             self.restarts.append(self.live)
+            if self.live == NEW and self.runtime:
+                (dns.DATA / "dnsfilter.db").write_bytes(b"migrated")
+                (dns.DATA / "dnsfilter.db-wal").write_bytes(b"candidate WAL")
             self.health.status = 503 if self.failure == "health" and self.live == NEW else 200
             if self.failure == "interrupt":
                 raise KeyboardInterrupt
             if self.live == OLD and self.failure == "rollback":
                 raise RuntimeError("old service failed")
-        elif cmd not in {("systemctl", "daemon-reload"), ("systemctl", "reset-failed"), ("podman", "load")}:
+        elif cmd not in {("systemctl", "stop"), ("systemctl", "start"), ("systemctl", "daemon-reload"), ("systemctl", "reset-failed"), ("podman", "load")}:
             self.fail(f"Unexpected command {args}")
 
     def command(self, operation="upgrade"):
-        args = dict(operation=operation, unit=self.template, config_hash=dns.digest(dns.CONFIG.read_bytes()),
+        args = dict(operation=operation, unit=self.template, runtime=self.runtime, config_hash=dns.digest(dns.CONFIG.read_bytes()),
                     networks=["10.44.8.0/22"], recipe=self.recipe, recipe_hash=recipe_hash(self.recipe), expected="")
         preview = dns.manage(args)
         if operation == "check-update":
             return preview
         return dns.manage(dict(args, expected=preview["plan"]))
 
+    def use_full_service(self):
+        self.enable(patch.multiple(dns, DATA=self.root / "volume", SERVICE_UID=os.geteuid()))
+        dns.DATA.mkdir(mode=0o700)
+        (dns.DATA / "dnsfilter.db").write_bytes(b"original")
+        self.previous_version = "v0.9.0"
+        self.runtime = runtime(yaml.safe_load(templates().get_template("dnsfilter.yml.j2").render(
+            wireguard_address="10.44.8.1/22")))
+        self.template = templates().get_template("wireguard-dnsfilter.service.j2").render(
+            dnsfilter_image_id="IMAGE_ID", dnsfilter_runtime_settings=self.runtime)
+        dns.UNIT.write_text(self.template.replace("IMAGE_ID", OLD))
+
+    def test_full_upgrade_and_rollback_restore_saved_database_without_mixing_journals(self):
+        self.use_full_service()
+        self.command()
+        self.assertEqual((dns.verified_sets()[0] / "dnsfilter.db").read_bytes(), b"original")
+        self.assertEqual((dns.DATA / "dnsfilter.db").read_bytes(), b"migrated")
+        self.command("rollback")
+        self.assertEqual((dns.DATA / "dnsfilter.db").read_bytes(), b"original")
+        self.assertFalse((dns.DATA / "dnsfilter.db-wal").exists())
+        self.assertTrue(list(self.root.glob("volume.previous-*/dnsfilter.db-wal")))
+
+    def test_migration_failure_recovers_state_and_backup_failure_restarts_original(self):
+        self.use_full_service()
+        self.failure = "backup"
+        with self.assertRaisesRegex(RuntimeError, "backup failed"):
+            self.command()
+        self.assertIn(("systemctl", "start", dns.NAME), self.events)
+        self.failure = "probe"
+        with self.assertRaisesRegex(RuntimeError, "restored and verified"):
+            self.command()
+        self.assertEqual((dns.DATA / "dnsfilter.db").read_bytes(), b"original")
+        self.assertEqual(self.live, OLD)
+
+    def test_full_rollback_checks_database_checksum_before_stopping(self):
+        self.use_full_service()
+        self.command()
+        (dns.verified_sets()[0] / "dnsfilter.db").write_bytes(b"wrong")
+        self.events.clear()
+        with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+            self.command("rollback")
+        self.assertNotIn(("systemctl", "stop", dns.NAME), self.events)
+
     def test_patch_release_upgrades_and_restores_v090(self):
         self.previous_version = "v0.9.0"
         preview = self.command("check-update")
         self.assertIn("v0.9.0", preview["installed"])
-        self.assertIn("v0.9.1", preview["candidate"])
+        self.assertIn("v1.0.0", preview["candidate"])
         self.assertTrue(self.command()["changed"])
         self.assertTrue(any(OLD in cmd and "-checkPolicy" in cmd for cmd in self.events))
         self.assertFalse(self.command()["changed"])
@@ -160,7 +218,7 @@ class ReleaseTests(unittest.TestCase):
     def test_preview_upgrade_noop_and_rollback_preserve_policy(self):
         preview = self.command("check-update")
         self.assertIn("v0.1.0", preview["installed"])
-        self.assertIn("v0.9.1", preview["candidate"])
+        self.assertIn("v1.0.0", preview["candidate"])
         self.assertTrue(all(c[:2] in {("systemctl", "show"), ("podman", "image"), ("podman", "container")} for c in self.events))
         self.assertTrue(self.command()["changed"])
         self.assertTrue(any("-checkPolicy" in c for c in self.events))
@@ -293,12 +351,12 @@ class ReleaseTests(unittest.TestCase):
             self.command("rollback")
         self.assertEqual(self.restarts, [NEW])
 
-    def test_optional_features_rejected_and_all_commands_dispatch(self):
+    def test_incomplete_full_settings_rejected_and_all_commands_dispatch(self):
         policy = yaml.safe_load(self.config)
-        self.assertTrue(stateless(policy))
+        self.assertEqual(runtime(policy), {})
         for key in ("database", "dashboard", "blocklists", "statistics", "profiles"):
             with self.assertRaises(ValueError):
-                stateless(dict(policy, **{key: {"enabled": True}}))
+                runtime(dict(policy, **{key: {"enabled": True}}))
         for action in ("upgrade", "check-update", "rollback"):
             with patch.object(container_cli, "run") as call:
                 container_cli.main("dnsfilter-" + action, [])
@@ -340,6 +398,6 @@ def run(*args, **kwargs):
                                 env=dict(os.environ, ANSIBLE_NOCOLOR="1", ANSIBLE_REMOTE_TEMP=str(root / "remote")))
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        for expected in ["v0.1.0", "v0.9.1", recipe_hash(self.recipe)[:12], "changed=0", "make dnsfilter-upgrade"]:
+        for expected in ["v0.1.0", "v1.0.0", recipe_hash(self.recipe)[:12], "changed=0", "make dnsfilter-upgrade"]:
             self.assertIn(expected, output)
         self.assertNotIn("keep.example", output)

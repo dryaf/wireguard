@@ -17,6 +17,7 @@ from wireguard import wireguard_interface, wireguard_ipv4, wireguard_number
 
 TAG = "wireguard-manager:wg0"
 DNS_TAG = "wireguard-manager:dnsfilter"
+WEB_TAG = "wireguard-manager:dnsfilter-web"
 DNS_PORT = 1053
 HELPER = "/usr/local/lib/wireguard-manager/wireguard_firewall.py"
 
@@ -204,6 +205,30 @@ class WireGuardFirewall:
                 changed = True
             return changed
 
+    def protect_web(self, gateway, admin=None):
+        """Guard only the dashboard sockets, even on hosts without UFW."""
+        gateway = wireguard_ipv4(gateway)
+        listeners = [(18081, "")]
+        if admin:
+            listeners.append((18443, f"-s {wireguard_ipv4(admin)}/32 "))
+        wanted = []
+        for port, source in listeners:
+            suffix = f"-p tcp -m tcp --dport {port} -m comment --comment {WEB_TAG}"
+            wanted.extend([
+                f"-A INPUT {source}-d {gateway}/32 -i wg0 {suffix} -j ACCEPT",
+                f"-A INPUT -d {gateway}/32 {suffix} -j DROP",
+            ])
+        with self.locked():
+            current = self.owned_rules(WEB_TAG)["filter"]
+            changes = [line.replace("-A ", "-D ", 1) for line in current]
+            changes.extend(line.replace("-A INPUT ", "-I INPUT 1 ", 1) for line in reversed(wanted))
+            self.restore({"filter": changes})
+            return True
+
+    def unprotect_web(self):
+        with self.locked():
+            return self.clear(WEB_TAG)
+
     def unprotect_dns(self):
         with self.locked():
             ipv4 = self.clear(DNS_TAG)
@@ -257,6 +282,10 @@ if __name__ == "__main__":
     commands.add_parser("down")
     commands.add_parser("check")
     commands.add_parser("refresh")
+    web = commands.add_parser("protect-web")
+    web.add_argument("--gateway", required=True)
+    web.add_argument("--admin")
+    commands.add_parser("unprotect-web")
     commands.add_parser("protect-dns")
     commands.add_parser("unprotect-dns")
     args = parser.parse_args()
@@ -264,6 +293,8 @@ if __name__ == "__main__":
         firewall = WireGuardFirewall(args.directory)
         if args.operation == "up":
             changed = firewall.up(args.dns, args.wan, args.dns_port)
+        elif args.operation == "protect-web":
+            changed = firewall.protect_web(args.gateway, args.admin)
         else:
             changed = getattr(firewall, args.operation.replace("-", "_"))()
         print(json.dumps({"ok": True, "changed": changed}))

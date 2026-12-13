@@ -65,7 +65,7 @@ def prompt(label, variable=None, default=""):
 
 
 def ask_dnsfilter():
-    label = "Use dnsfilter for all VPN clients (keep saved policy; first install blocks malware only)? [y/N]: "
+    label = "Use dnsfilter for all VPN clients (keep saved policy, new installs include ads, malware, SQLite and a VPN dashboard)? [y/N]: "
     while True:
         answer = prompt(label, "DNSFILTER", "no").strip().lower()
         if answer in {"y", "yes"}:
@@ -207,27 +207,45 @@ def monitor(dnsfilter_only=False, follow=True):
     os.execvp(args[0], args)
 
 
+def ssh_command(server):
+    name, host, port, variables = server
+    user = str(variables.get("ansible_user", ""))
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", user):
+        raise ValueError(f"Set a valid ansible_user for {name}")
+    args = ["ssh", "-o", "HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
+            "-o", "KbdInteractiveAuthentication=no", "-o", "Compression=no", "-o", "ForwardAgent=no",
+            "-o", "ConnectTimeout=15", "-o", "ConnectionAttempts=1", "-o", "StrictHostKeyChecking=yes",
+            "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-p", str(port), "-l", user]
+    args.extend(shlex.split(str(variables.get("ansible_ssh_common_args", ""))))
+    return args
+
+
 def check_ssh():
-    for name, host, port, variables in servers():
-        user = str(variables.get("ansible_user", ""))
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", user):
-            raise ValueError(f"Set a valid ansible_user for {name}")
-        args = ["ssh", "-o", "HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
-                "-o", "KbdInteractiveAuthentication=no", "-o", "Compression=no", "-o", "ForwardAgent=no",
-                "-o", "ConnectTimeout=15", "-o", "ConnectionAttempts=1", "-o", "StrictHostKeyChecking=yes",
-                "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-p", str(port), "-l", user]
-        args.extend(shlex.split(str(variables.get("ansible_ssh_common_args", ""))))
+    for server in servers():
+        name, host, port, variables = server
+        args = ssh_command(server)
+        user = variables["ansible_user"]
         run(*args, host, "true" if user == "root" else "sudo -n true")
         print(f"Verified key-only SSH and required administrator access: {name} ({host}:{port})")
 
 
 def main(command, extra):
-    if command in PLAYBOOKS:
+    if command == "dnsfilter-admin-setup":
+        from dnsfilter_admin import configure
+        if extra:
+            raise ValueError("Use make dnsfilter-admin-setup without additional playbook arguments")
+        configure(servers(), ssh_command, INVENTORY)
+    elif command in PLAYBOOKS:
         args = ["ansible-playbook", "-i", INVENTORY, PLAYBOOKS[command]]
         if command in {"vpn-client-add", "vpn-client-remove", "vpn-client-qrcode"}:
             os.environ["CLIENT_NAME"] = prompt("Client name: ", "CLIENT_NAME")
         if command == "vpn-server-setup":
             settings = {"dnsfilter_enabled": ask_dnsfilter()}
+            if settings["dnsfilter_enabled"] and "DNSFILTER_MODE" in os.environ:
+                mode = os.environ["DNSFILTER_MODE"].strip().lower()
+                if mode not in ("full", "lightweight"):
+                    raise ValueError("DNSFILTER_MODE must be full or lightweight")
+                settings["dnsfilter_mode"] = mode
             if not settings["dnsfilter_enabled"]:
                 settings["dns_server"] = str(ipaddress.IPv4Address(prompt("DNS server (default: 1.1.1.1): ", "DNS_SERVER", "1.1.1.1")))
             args.extend(["--extra-vars", json.dumps(settings)])

@@ -62,6 +62,27 @@
         that: not dnsfilter_pending.stat.exists
         fail_msg: 'An incomplete DNS image change needs recovery. Inspect the retained files and run make dnsfilter-rollback.'
 
+    - name: Include HTTPS credentials in the DNS recovery transaction
+      when: dnsfilter_admin_change | default(false)
+      block:
+        - name: Inspect the credential directory without following links
+          ansible.builtin.stat:
+            path: /etc/wireguard-dnsfilter/admin
+            follow: false
+          register: dnsfilter_previous_admin
+
+        - name: Only use a private root-managed credential directory
+          ansible.builtin.assert:
+            that: >-
+              not dnsfilter_previous_admin.stat.exists or
+              (dnsfilter_previous_admin.stat.isdir and dnsfilter_previous_admin.stat.uid == 0
+               and dnsfilter_previous_admin.stat.gid == 65532 and dnsfilter_previous_admin.stat.mode == '0750')
+
+        - name: Track certificate, key and password hash alongside the configuration
+          ansible.builtin.set_fact:
+            dnsfilter_files: "{{ dnsfilter_files + [dict(name=item, path='/etc/wireguard-dnsfilter/admin/' ~ item)] }}"
+          loop: [admin.crt, admin.key, admin.hash]
+
     - name: Inspect previous DNS filter files without following links
       ansible.builtin.stat:
         path: "{{ item.path }}"
@@ -139,19 +160,68 @@
         fail_msg: 'Ports 1053 and 18080 are already in use; existing listeners were left unchanged.'
       when: dnsfilter_previous_service.state | default('') != 'running'
 
+    - name: Choose full mode for new installations and preserve existing deployments
+      ansible.builtin.set_fact:
+        dnsfilter_full: "{{ dnsfilter_saved_policy | dnsfilter_full_mode(dnsfilter_mode | default(none)) }}"
+        dnsfilter_existing_full: "{{ dnsfilter_saved_policy.get('database', {}).get('enabled', false) }}"
+        dnsfilter_defer_web: false
+
+    - name: Combine managed DNS defaults with installed policy
+      ansible.builtin.set_fact:
+        dnsfilter_candidate_policy: >-
+          {{ lookup('template', 'templates/dnsfilter.yml.j2') | from_yaml |
+             dnsfilter_setup_policy(dnsfilter_saved_policy, dnsfilter_admin_peer | default(none),
+                                    dnsfilter_admin_hostname | default(none)) }}
+      when: not dnsfilter_update_only | default(false)
+      no_log: true
+
+    - name: Require an installed full policy for HTTPS setup
+      ansible.builtin.assert:
+        that:
+          - dnsfilter_existing_full
+          - (dnsfilter_saved_policy | dnsfilter_runtime).dashboard_addr is defined
+          - dnsfilter_previous_service.state | default('') == 'running'
+        fail_msg: Enable full mode with DNSFILTER=yes DNSFILTER_MODE=full make vpn-server-setup first.
+      when: dnsfilter_admin_change | default(false)
+
+    - name: Set only the administrator grant and origin on the installed policy
+      ansible.builtin.set_fact:
+        dnsfilter_candidate_policy: "{{ dnsfilter_saved_policy | dnsfilter_setup_policy(dnsfilter_saved_policy, dnsfilter_admin_peer, dnsfilter_admin_hostname) }}"
+      when: dnsfilter_admin_change | default(false)
+      no_log: true
+
+    - name: Prepare the requested flag without changing other DNS settings
+      ansible.builtin.set_fact:
+        dnsfilter_candidate_policy: "{{ dnsfilter_saved_policy | dnsfilter_update_policy(dnsfilter_category, dnsfilter_value) }}"
+      when: dnsfilter_update_only | default(false) and not dnsfilter_admin_change | default(false)
+      no_log: true
+
+    - name: Validate container paths and listener scope
+      ansible.builtin.set_fact:
+        dnsfilter_runtime_settings: "{{ dnsfilter_candidate_policy | dnsfilter_runtime }}"
+        dnsfilter_admin_ip: "{{ dnsfilter_candidate_policy.get('dashboard', {}).get('admin', {}).get('allowed_clients', [''])[0].split('/')[0] }}"
+        dnsfilter_build: "{{ not dnsfilter_update_only | default(false) and not dnsfilter_existing_full }}"
+
+    - name: Stage the validated settings without rewriting unchanged YAML
+      ansible.builtin.copy:
+        content: "{{ dnsfilter_previous_config.content | b64decode if dnsfilter_candidate_policy == dnsfilter_saved_policy else dnsfilter_candidate_policy | to_nice_yaml }}"
+        dest: "{{ dnsfilter_stage.path }}/config.yml"
+        mode: '0444'
+      no_log: true
+
     - name: Create a build context containing only the pinned recipe
       ansible.builtin.file:
         path: "{{ dnsfilter_stage.path }}/build"
         state: directory
         mode: '0700'
-      when: not dnsfilter_update_only | default(false)
+      when: dnsfilter_build
 
     - name: Stage the pinned container build recipe
       ansible.builtin.copy:
         src: Dockerfile
         dest: "{{ dnsfilter_stage.path }}/build/Containerfile"
         mode: '0600'
-      when: not dnsfilter_update_only | default(false)
+      when: dnsfilter_build
 
     - name: Build the pinned DNS filter entirely inside containers
       ansible.builtin.command:
@@ -165,53 +235,28 @@
           - "--file={{ dnsfilter_stage.path }}/build/Containerfile"
           - "{{ dnsfilter_stage.path }}/build"
       changed_when: false
-      when: not dnsfilter_update_only | default(false)
+      when: dnsfilter_build
 
     - name: Read the exact built image ID
       ansible.builtin.slurp:
         src: "{{ dnsfilter_stage.path }}/image-id"
       register: dnsfilter_built_image
-      when: not dnsfilter_update_only | default(false)
+      when: dnsfilter_build
 
     - name: Record the immutable DNS filter image
       ansible.builtin.set_fact:
         dnsfilter_image_id: "{{ dnsfilter_built_image.content | b64decode | trim }}"
-      when: not dnsfilter_update_only | default(false)
+      when: dnsfilter_build
 
     - name: Reuse the installed immutable image for a policy-only change
       ansible.builtin.set_fact:
         dnsfilter_image_id: "{{ (dnsfilter_previous_unit.content | b64decode | regex_findall('(?m)^ExecStart=/usr/bin/podman run .* (sha256:[a-f0-9]{64})$') | first) | default('') }}"
-      when: dnsfilter_update_only | default(false)
+      when: not dnsfilter_build
 
     - name: Validate the immutable image identifier
       ansible.builtin.assert:
         that:
           - dnsfilter_image_id is match('^sha256:[a-f0-9]{64}$')
-
-    - name: Stage the DNS policy for the actual VPN subnet
-      ansible.builtin.template:
-        src: templates/dnsfilter.yml.j2
-        dest: "{{ dnsfilter_stage.path }}/config.yml"
-        mode: '0444'
-      when: not dnsfilter_update_only | default(false)
-
-    - name: Prepare the requested flag without changing other DNS settings
-      ansible.builtin.set_fact:
-        dnsfilter_candidate_policy: "{{ dnsfilter_saved_policy | dnsfilter_update_policy(dnsfilter_category, dnsfilter_value) }}"
-      when: dnsfilter_update_only | default(false)
-      no_log: true
-
-    - name: Stage only the requested flag while preserving the remaining DNS settings
-      ansible.builtin.copy:
-        content: "{{ dnsfilter_previous_config.content | b64decode if dnsfilter_candidate_policy == dnsfilter_saved_policy else dnsfilter_candidate_policy | to_nice_yaml }}"
-        dest: "{{ dnsfilter_stage.path }}/config.yml"
-        mode: '0444'
-      when: dnsfilter_update_only | default(false)
-
-    - name: Reject unsupported persistent or web policy before starting a container
-      ansible.builtin.assert:
-        that: dnsfilter_candidate_policy | dnsfilter_stateless
-      when: dnsfilter_update_only | default(false)
 
     - name: Validate the policy in an isolated non-root container
       ansible.builtin.command:
@@ -234,19 +279,27 @@
           - /etc/dnsfilter.yml
       changed_when: false
 
+    - name: Validate persistent policy and preload first-use lists
+      ansible.builtin.include_tasks: dnsfilter_full.yml
+      when: dnsfilter_runtime_settings | length > 0
+
+    - name: Stage and check HTTPS credentials before changing the service
+      ansible.builtin.include_tasks: dnsfilter_admin.yml
+      when: dnsfilter_admin_change | default(false)
+
     - name: Stage the container service definition
       ansible.builtin.template:
         src: templates/wireguard-dnsfilter.service.j2
         dest: "{{ dnsfilter_stage.path }}/unit"
         mode: '0600'
-      when: not dnsfilter_update_only | default(false)
+      when: not dnsfilter_update_only | default(false) or dnsfilter_admin_change | default(false)
 
     - name: Preserve the installed unit during a policy-only change
       ansible.builtin.copy:
         content: "{{ dnsfilter_previous_unit.content | b64decode }}"
         dest: "{{ dnsfilter_stage.path }}/unit"
         mode: '0600'
-      when: dnsfilter_update_only | default(false)
+      when: dnsfilter_update_only | default(false) and not dnsfilter_admin_change | default(false)
 
     - name: Preserve existing configuration and service definition
       ansible.builtin.copy:
@@ -261,9 +314,33 @@
       ansible.builtin.set_fact:
         dnsfilter_live_changes: true
 
+    - name: Install validated credentials under the DNS deployment lock
+      when: dnsfilter_admin_change | default(false)
+      block:
+        - name: Create the private HTTPS directory
+          ansible.builtin.file:
+            path: /etc/wireguard-dnsfilter/admin
+            state: directory
+            owner: root
+            group: '65532'
+            mode: '0750'
+
+        - name: Publish only the service's three credential files
+          ansible.builtin.copy:
+            src: "{{ dnsfilter_stage.path }}/{{ item }}"
+            dest: "/etc/wireguard-dnsfilter/admin/{{ item }}"
+            remote_src: true
+            owner: root
+            group: '65532'
+            mode: '0640'
+          loop: [admin.crt, admin.key, admin.hash]
+          register: dnsfilter_admin_install
+          no_log: true
+          diff: false
+
     - name: Activate the validated configuration
       ansible.builtin.copy:
-        src: "{{ dnsfilter_stage.path }}/config.yml"
+        src: "{{ dnsfilter_stage.path }}/{{ 'bootstrap.yml' if dnsfilter_defer_web else 'config.yml' }}"
         dest: /etc/wireguard-dnsfilter/config.yml
         remote_src: true
         owner: root
@@ -290,7 +367,7 @@
         name: wireguard-dnsfilter
         enabled: true
         daemon_reload: true
-        state: "{{ 'restarted' if dnsfilter_config_install.changed or dnsfilter_unit_install.changed else 'started' }}"
+        state: "{{ 'restarted' if dnsfilter_config_install.changed or dnsfilter_unit_install.changed or dnsfilter_admin_install.changed | default(false) else 'started' }}"
 
     - name: Verify the running container over UDP and TCP
       ansible.builtin.include_tasks: verify_dnsfilter.yml

@@ -50,6 +50,12 @@
     msg:
       service: "{{ ansible_facts.services.get('wireguard-dnsfilter.service', {'state': 'not installed'}) }}"
       healthy: "{{ ansible_facts.services.get('wireguard-dnsfilter.service', {}).get('state') == 'running' and dnsfilter_status_health.status | default(-1) == 200 and dnsfilter_status_health.content | default('') | trim == 'OK' }}"
+      mode: "{{ 'full' if dnsfilter_status_policy.get('database', {}).get('enabled', false) else 'lightweight' }}"
+      dashboard: "{{ 'http://' ~ dnsfilter_status_policy.dashboard.listen_addr ~ '/' if dnsfilter_status_policy.get('dashboard', {}).get('enabled', false) else 'off' }}"
+      administration: "{{ dnsfilter_status_policy.get('dashboard', {}).get('admin', {}).get('origin', 'off') }}"
+      hourly_statistics: "{{ dnsfilter_status_policy.get('statistics', {}).get('hourly', false) }}"
+      profiles: "{{ dnsfilter_status_policy.get('profiles', {}).get('enabled', false) }}"
+      filtering_mode: "{{ dnsfilter_status_policy.get('blocklists', {}).get('mode', 'upstream') }}"
       filter_flags:
         ads: "{{ dnsfilter_status_policy.get('filter_ads', false) }}"
         porn: "{{ dnsfilter_status_policy.get('filter_porn', false) }}"
@@ -60,5 +66,5 @@
       notes:
         - 'An empty redirect list means this output does not confirm that VPN clients use the filter.'
         - 'Cloudflare adult filtering also blocks malware. AdGuard can also block unsafe domains; disabling one flag does not override another upstream policy.'
-        - 'Counters reset on restart. Cached blocks do not increment blocked_total again; NXDOMAIN is also classified as blocked by upstream dnsfilter.'
-        - 'v0.9.1 omits per-client block logs. Compare counters and test UDP/TCP from a connected peer.'
+        - 'In-memory counters reset on restart. Check confirmed_blocks_total and inferred_blocks_total for filter decisions.'
+        - 'v1.0.0 omits per-client block logs. Compare counters and test UDP/TCP from a connected peer.'

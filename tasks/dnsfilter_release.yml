@@ -1,5 +1,5 @@
 ---
-# Parse YAML on the controller. Only the digest and networks go back to the
+# Parse YAML on the controller. Only the digest and listener metadata go back to the
 # host. The module checks the digest under the same lock as setup and toggles.
 - name: Read the exact installed DNS policy
   ansible.builtin.slurp:
@@ -18,9 +18,10 @@
       ansible.builtin.fail:
         msg: 'Invalid YAML in /etc/wireguard-dnsfilter/config.yml. Check indentation, duplicate keys and values. DNS was left unchanged.'
 
-- name: Check that the existing policy is compatible with DNS-only operation
-  ansible.builtin.assert:
-    that: dnsfilter_policy | dnsfilter_stateless
+- name: Check managed storage and VPN listener settings
+  ansible.builtin.set_fact:
+    dnsfilter_runtime_settings: "{{ dnsfilter_policy | dnsfilter_runtime }}"
+    dnsfilter_admin_ip: "{{ dnsfilter_policy.get('dashboard', {}).get('admin', {}).get('allowed_clients', [''])[0].split('/')[0] }}"
 
 - name: Compare the managed unit and local Podman image to the selected release
   dnsfilter_release: &release
@@ -30,6 +31,7 @@
     unit: "{{ lookup('template', 'wireguard-dnsfilter.service.j2') }}"
     config_hash: "{{ dnsfilter_raw.content | b64decode | hash('sha256') }}"
     networks: "{{ dnsfilter_policy.allowed_clients }}"
+    runtime: "{{ dnsfilter_runtime_settings }}"
   vars:
     dnsfilter_image_id: IMAGE_ID
   register: dnsfilter_preview

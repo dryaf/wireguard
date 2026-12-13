@@ -7,3 +7,7 @@
 -A wg-private-services -p udp --dport 53 -j DROP
 -A wg-private-services -p tcp --dport 53 -j DROP
 -A wg-private-services -p tcp --dport 8080 -j DROP
+{% if wireguard_web_gateway | default('') and item.chain == 'ufw-before-input' %}
+-A wg-private-services -d {{ wireguard_web_gateway | wireguard_ipv4 }}/32 -p tcp --dport 18081 -j DROP
+-A wg-private-services -d {{ wireguard_web_gateway | wireguard_ipv4 }}/32 -p tcp --dport 18443 -j DROP
+{% endif %}

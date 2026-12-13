@@ -1,0 +1,47 @@
+---
+- name: Copy the selected TLS pair into the private staging directory on the gateway
+  ansible.builtin.command:
+    argv:
+      - install
+      - -m
+      - '0600'
+      - --
+      - "{{ '/etc/letsencrypt/live/' ~ dnsfilter_admin_hostname ~ '/' ~ item.pem if dnsfilter_admin_source == 'certbot' else '/etc/wireguard-dnsfilter/admin/' ~ item.name }}"
+      - "{{ dnsfilter_stage.path }}/{{ item.name }}"
+  loop:
+    - {name: admin.crt, pem: fullchain.pem}
+    - {name: admin.key, pem: privkey.pem}
+
+- name: Verify the certificate hostname and validity before restarting DNS
+  ansible.builtin.command:
+    argv: [openssl, verify, -partial_chain, -trusted, admin.crt, -verify_hostname, "{{ dnsfilter_admin_hostname }}", admin.crt]
+    chdir: "{{ dnsfilter_stage.path }}"
+  changed_when: false
+
+- name: Verify the TLS private key matches the certificate
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "import ssl; ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain('admin.crt', 'admin.key', password='')"
+    chdir: "{{ dnsfilter_stage.path }}"
+  changed_when: false
+
+- name: Stage the new password hash privately
+  ansible.builtin.copy:
+    content: "{{ dnsfilter_new_hash }}\n"
+    dest: "{{ dnsfilter_stage.path }}/admin.hash"
+    mode: '0600'
+  no_log: true
+  diff: false
+  when: dnsfilter_new_hash | length > 0
+
+- name: Retain the current administrator password
+  ansible.builtin.copy:
+    src: /etc/wireguard-dnsfilter/admin/admin.hash
+    dest: "{{ dnsfilter_stage.path }}/admin.hash"
+    remote_src: true
+    mode: '0600'
+  no_log: true
+  diff: false
+  when: dnsfilter_new_hash | length == 0

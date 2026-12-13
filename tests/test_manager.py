@@ -179,6 +179,14 @@ class ManagerFixture(unittest.TestCase):
 
 
 class RemovalTests(ManagerFixture):
+    def test_dnsfilter_addresses_do_not_pass_to_a_new_peer(self):
+        with patch.object(Path, "is_dir", return_value=True):
+            self.manager.remove("alice")
+        self.assertEqual((self.directory / ".dnsfilter-reserved").read_text(), "10.99.0.2/32\n")
+        result = self.manager.add("bob", self.client_template(), "psk")
+        self.assertEqual(result["address"], "10.99.0.3/32")
+
+
     def test_rosenpass_failure_preserves_receipt_but_revokes_access_immediately(self):
         with patch.object(self.manager, "reconcile_rosenpass", side_effect=OperationError("Rosenpass unavailable")):
             with self.assertRaisesRegex(OperationError, "Rosenpass unavailable"):

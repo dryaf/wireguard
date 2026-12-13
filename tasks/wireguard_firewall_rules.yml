@@ -35,6 +35,26 @@
     - wg0
     - lo
 
+- name: Check for the optional DNS filter installation
+  ansible.builtin.stat:
+    path: /etc/wireguard-dnsfilter/config.yml
+  register: wireguard_dnsfilter_config
+
+- name: Read installed DNS listener settings
+  ansible.builtin.slurp:
+    src: /etc/wireguard-dnsfilter/config.yml
+  register: wireguard_dns_settings
+  no_log: true
+  when: wireguard_dnsfilter_config.stat.exists
+
+- name: Locate the VPN dashboard for persistent firewall protection
+  ansible.builtin.set_fact:
+    wireguard_web_gateway: "{{ wireguard_web_policy.get('listen_addr', '').split(':')[0] }}"
+    wireguard_web_admin: "{{ wireguard_web_policy.get('admin', {}).get('allowed_clients', [''])[0].split('/')[0] }}"
+  vars:
+    wireguard_web_policy: "{{ (wireguard_dns_settings.content | b64decode | from_yaml | default({}, true)).get('dashboard', {}) }}"
+  when: wireguard_dnsfilter_config.stat.exists
+
 - name: Protect private services before existing UFW allow rules
   vars:
     wireguard_ufw_files:
@@ -103,14 +123,16 @@
       register: wireguard_rule_refresh
       changed_when: (wireguard_rule_refresh.stdout | from_json).changed
 
-- name: Check for the optional DNS filter installation
-  ansible.builtin.stat:
-    path: /etc/wireguard-dnsfilter/config.yml
-  register: wireguard_dnsfilter_config
-
 - name: Restore private DNS port protection after a UFW reload
   ansible.builtin.command:
     argv: [/usr/local/lib/wireguard-manager/wireguard_firewall.py, protect-dns]
   register: wireguard_dnsfilter_guard
   changed_when: (wireguard_dnsfilter_guard.stdout | from_json).changed
   when: wireguard_dnsfilter_config.stat.exists
+
+- name: Restore VPN-only dashboard rules after a UFW reload
+  ansible.builtin.command:
+    argv: >-
+      {{ ['/usr/local/lib/wireguard-manager/wireguard_firewall.py', 'protect-web', '--gateway', wireguard_web_gateway | wireguard_ipv4]
+         + (['--admin', wireguard_web_admin | wireguard_ipv4] if wireguard_web_admin else []) }}
+  when: wireguard_web_gateway | default('') | length > 0

@@ -1,0 +1,36 @@
+---
+- name: Bring up web listeners after the VPN owns its gateway address
+  block:
+    - name: Enable the validated VPN dashboard
+      ansible.builtin.copy:
+        src: "{{ dnsfilter_stage.path }}/config.yml"
+        dest: /etc/wireguard-dnsfilter/config.yml
+        remote_src: true
+        mode: '0444'
+
+    - name: Restart DNS with the VPN dashboard
+      ansible.builtin.systemd_service:
+        name: wireguard-dnsfilter
+        state: restarted
+
+    - name: Verify DNS after enabling the web listeners
+      ansible.builtin.include_tasks: verify_dnsfilter.yml
+  rescue:
+    - name: Retain working DNS routing after a dashboard failure
+      ansible.builtin.copy:
+        src: "{{ dnsfilter_stage.path }}/bootstrap.yml"
+        dest: /etc/wireguard-dnsfilter/config.yml
+        remote_src: true
+        mode: '0444'
+
+    - name: Resume verified filtering without the failed web listener
+      ansible.builtin.systemd_service:
+        name: wireguard-dnsfilter
+        state: restarted
+
+    - name: Verify restored DNS
+      ansible.builtin.include_tasks: verify_dnsfilter.yml
+
+    - name: Explain the partial installation
+      ansible.builtin.fail:
+        msg: 'VPN and DNS are active. Dashboard activation failed. Check ports, TLS credentials and make dnsfilter-logs, then repeat setup.'

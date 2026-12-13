@@ -3,9 +3,9 @@
   "collections": [
     {
       "name": "ansible.mysql",
-      "version": "5.2.0",
-      "sha256": "6c512dc728612a53ef0a535b5ef09c619cf3a1a57e8ba8987699f537dbe1a6b3",
-      "url": "https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/artifacts/ansible-mysql-5.2.0.tar.gz",
+      "version": "5.2.1",
+      "sha256": "7dd1ea263ff4d7caf16092d204253fe3da0db13f7ca613ba2efa06f2e5716daf",
+      "url": "https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/artifacts/ansible-mysql-5.2.1.tar.gz",
       "dependencies": {}
     },
     {
@@ -17,9 +17,9 @@
     },
     {
       "name": "community.crypto",
-      "version": "3.5.1",
-      "sha256": "90ab666a027b47c7cb2f46b6a1e1725798e7cf6baa47b1a765e5a3c754799355",
-      "url": "https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/artifacts/community-crypto-3.5.1.tar.gz",
+      "version": "3.6.1",
+      "sha256": "1e853a5da6c52c21b6b80ed4a0e2f1a27fe917f935f2af06ba5945e6d2ebe32c",
+      "url": "https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/artifacts/community-crypto-3.6.1.tar.gz",
       "dependencies": {}
     },
     {

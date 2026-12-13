@@ -2,7 +2,7 @@
 [Unit]
 Description=DNS filtering for WireGuard clients
 Wants=network-online.target
-After=network-online.target
+After=network-online.target{{ " wg-quick@wg0.service" if dnsfilter_runtime_settings | default({}) else "" }}
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
@@ -11,9 +11,13 @@ Type=exec
 RuntimeDirectory=wireguard-dnsfilter
 RuntimeDirectoryMode=0700
 ExecStartPre=/usr/local/lib/wireguard-manager/wireguard_firewall.py protect-dns
+{% if dnsfilter_runtime_settings | default({}) -%}
+ExecStartPre=/usr/local/lib/wireguard-manager/wireguard_firewall.py protect-web --gateway {{ dnsfilter_runtime_settings.dashboard_addr.split(':')[0] }}{{ ' --admin ' ~ dnsfilter_admin_ip if dnsfilter_runtime_settings.admin_addr is defined else '' }}
+ExecStopPost=/usr/local/lib/wireguard-manager/wireguard_firewall.py unprotect-web
+{% endif -%}
 ExecStartPre=-/usr/bin/podman rm --force --ignore --cidfile=/run/wireguard-dnsfilter/container-id
 ExecStartPre=/usr/bin/rm -f /run/wireguard-dnsfilter/container-id
-ExecStart=/usr/bin/podman run --rm --name wireguard-dnsfilter --label=io.dryaf.wireguard.dnsfilter=managed --cidfile=/run/wireguard-dnsfilter/container-id --pull=never --network=host --read-only --user=65532:65532 --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=128 --memory=256m --log-driver=journald --mount=type=bind,src=/etc/wireguard-dnsfilter/config.yml,dst=/etc/dnsfilter.yml,readonly {{ dnsfilter_image_id }}
+ExecStart=/usr/bin/podman run --rm --name wireguard-dnsfilter --label=io.dryaf.wireguard.dnsfilter=managed --cidfile=/run/wireguard-dnsfilter/container-id --pull=never --network=host --read-only --user=65532:65532 --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=128 --memory={{ '768m' if dnsfilter_runtime_settings | default({}) else '256m' }} --log-driver=journald --mount=type=bind,src=/etc/wireguard-dnsfilter/config.yml,dst=/etc/dnsfilter.yml,readonly{% if dnsfilter_runtime_settings | default({}) %} --mount=type=bind,src=/var/lib/wireguard-dnsfilter,dst=/var/lib/dnsfilter{% if dnsfilter_runtime_settings.admin_addr is defined %} --mount=type=bind,src=/etc/wireguard-dnsfilter/admin,dst=/etc/dnsfilter-admin,readonly{% endif %}{% endif %} {{ dnsfilter_image_id }}
 ExecStop=-/usr/bin/podman stop --ignore --time=10 --cidfile=/run/wireguard-dnsfilter/container-id
 ExecStopPost=-/usr/bin/podman rm --force --ignore --cidfile=/run/wireguard-dnsfilter/container-id
 Restart=on-failure

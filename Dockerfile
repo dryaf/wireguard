@@ -8,8 +8,8 @@ FROM ghcr.io/google/osv-scanner:v2.7.0@sha256:4f3b7e2c64b9d38a5febc5a7e4a3dfef1d
 FROM docker.io/library/golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS dnsfilter-build
 ENV GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org CGO_ENABLED=0 GOFLAGS=-mod=readonly GOMAXPROCS=2
 WORKDIR /src
-RUN wget --https-only --timeout=60 --tries=3 -q -O /tmp/source.tar.gz https://codeload.github.com/dryaf/dnsfilter/tar.gz/b8376953961eab24867aa348cc2815d1ee8c23e4 \
-    && printf '%s  /tmp/source.tar.gz\n' bc953a643a37223792c1d5969409559ee72bb4dee77ce1754ed183ed4d5a30da | sha256sum --check \
+RUN wget --https-only --timeout=60 --tries=3 -q -O /tmp/source.tar.gz https://codeload.github.com/dryaf/dnsfilter/tar.gz/ce31607b692053742745d29cb282612fbd72ab7b \
+    && printf '%s  /tmp/source.tar.gz\n' 688a831dca857e481cb8e81384e5d2336c9dbbddcf210e5234184cb9d7a030da | sha256sum --check \
     && tar -xzf /tmp/source.tar.gz --strip-components=1 -C /src \
     && rm /tmp/source.tar.gz
 # Retain the x/net security update and pin the full resulting module selection.
@@ -38,8 +38,8 @@ RUN --network=none go test -p 1 -trimpath -buildvcs=false ./... \
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:18f4cc26c9ffa7f20a359298be7deadac5c607c8e03a02b8119f1a5fc2f82c99 AS dnsfilter-runtime
 LABEL org.opencontainers.image.source="https://github.com/dryaf/dnsfilter" \
-    org.opencontainers.image.version="v0.9.1" \
-    org.opencontainers.image.revision="b8376953961eab24867aa348cc2815d1ee8c23e4"
+    org.opencontainers.image.version="v1.0.0" \
+    org.opencontainers.image.revision="ce31607b692053742745d29cb282612fbd72ab7b"
 COPY --from=dnsfilter-build --chmod=0555 /out/dns-filter /dns-filter
 USER 65532:65532
 STOPSIGNAL SIGTERM

@@ -17,7 +17,7 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "files"), str(ROOT / "filter_p
 import container_cli
 from wireguard import FilterModule
 from wireguard_firewall import HELPER, OperationError, managed_policy
-from dnsfilter import update_policy
+from dnsfilter import full_mode, runtime, setup_policy, update_policy
 
 
 def templates():
@@ -55,10 +55,62 @@ class DNSFilterTests(unittest.TestCase):
         config = yaml.safe_load(templates().get_template("dnsfilter.yml.j2").render(wireguard_address="10.44.8.1/22"))
         self.assertIs(config["filter_malware"], True)
         self.assertIs(config["filter_porn"], False)
-        self.assertIs(config["filter_ads"], False)
+        self.assertIs(config["filter_ads"], True)
         self.assertEqual(config["whitelist"], [])
         self.assertEqual(config["allowed_clients"], ["10.44.8.0/22"])
         self.assertEqual(config["metrics_addr"], "127.0.0.1:18080")
+
+    def test_full_mode_and_admin_require_explicit_private_settings(self):
+        default = yaml.safe_load(templates().get_template("dnsfilter.yml.j2").render(wireguard_address="10.44.8.1/22"))
+        self.assertTrue(full_mode({}))
+        self.assertEqual(default["statistics"], {"hourly": True, "upstream_observations": False})
+        self.assertTrue(default["profiles"]["enabled"])
+        self.assertEqual(default["blocklists"]["seed_presets"], ["hagezi-normal"])
+        self.assertEqual(default["blocklists"]["mode"], "hybrid")
+        self.assertNotIn("admin", default["dashboard"])
+        config = setup_policy(default, {}, "10.44.8.2", "dns.example.test")
+        self.assertEqual(config["dashboard"]["admin"]["allowed_clients"], ["10.44.8.2/32"])
+        settings = runtime(config)
+        self.assertEqual(settings["admin_addr"], "10.44.8.1:18443")
+        rendered = templates().get_template("wireguard-dnsfilter.service.j2").render(
+            dnsfilter_runtime_settings=settings, dnsfilter_admin_ip="10.44.8.2", dnsfilter_image_id="IMAGE_ID")
+        self.assertIn("protect-web --gateway 10.44.8.1 --admin 10.44.8.2", rendered)
+        self.assertIn("dst=/etc/dnsfilter-admin,readonly", rendered)
+        self.assertIn("dst=/var/lib/dnsfilter ", rendered)
+        self.assertIn("After=network-online.target wg-quick@wg0.service", rendered)
+        self.assertEqual(setup_policy(default, config), config)
+        self.assertNotIn("admin", setup_policy(default, config, "disabled")["dashboard"])
+        for peer in ("10.44.8.1", "10.44.8.0/22", "10.45.0.2", "10.44.11.255", "0.0.0.0"):
+            with self.subTest(peer=peer), self.assertRaises(ValueError):
+                runtime(setup_policy(default, {}, peer, "dns.example.test"))
+        for key, value in [("database", {"enabled": True, "path": "/tmp/test"}),
+                           ("dashboard", {"enabled": True, "listen_addr": "0.0.0.0:18081"})]:
+            with self.assertRaises(ValueError):
+                runtime(dict(config, **{key: value}))
+
+    def test_preserve_lightweight_and_custom_flags_across_explicit_mode_changes(self):
+        template = templates().get_template("dnsfilter.yml.j2")
+        light = yaml.safe_load(template.render(wireguard_address="10.99.0.1/24", dnsfilter_full=False))
+        self.assertFalse(full_mode(light))
+        self.assertFalse(light["filter_ads"])
+        self.assertEqual(runtime(light), {})
+        light["whitelist"] = ["keep.example.test"]
+        defaults = yaml.safe_load(template.render(wireguard_address="10.99.0.1/24", dnsfilter_saved_policy=light,
+                                                 dnsfilter_full=full_mode(light, "full")))
+        updated = setup_policy(defaults, light)
+        self.assertTrue(full_mode(updated))
+        self.assertFalse(updated["filter_ads"])
+        self.assertEqual(updated["whitelist"], light["whitelist"])
+        self.assertEqual(setup_policy(light, updated), light)
+        for mode in ("full", "lightweight", "unknown"):
+            with patch.dict(os.environ, DNSFILTER="yes", DNSFILTER_MODE=mode), patch.object(container_cli, "run") as call:
+                if mode == "unknown":
+                    with self.assertRaises(ValueError):
+                        container_cli.main("vpn-server-setup", [])
+                    call.assert_not_called()
+                else:
+                    container_cli.main("vpn-server-setup", [])
+                    self.assertEqual(json.loads(call.call_args.args[-1])["dnsfilter_mode"], mode)
 
     def test_enable_switch_routes_all_client_dns_to_the_actual_gateway(self):
         values = dict(wireguard_address="10.44.8.1/22", wireguard_port=51820, server_priv_key_final="TEST_ONLY",

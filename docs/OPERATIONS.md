@@ -142,14 +142,14 @@ the systemd journal, including on servers without `/var/log/auth.log`.
 ### Optional DNS filtering
 
 The optional installer supports amd64 and arm64 Debian/Ubuntu servers. It installs
-root-managed Podman and builds [dnsfilter v0.9.1](https://github.com/dryaf/dnsfilter/releases/tag/v0.9.1)
-at commit `b8376953961eab24867aa348cc2815d1ee8c23e4`.
-The [source archive](https://codeload.github.com/dryaf/dnsfilter/tar.gz/b8376953961eab24867aa348cc2815d1ee8c23e4)
-has SHA-256 `bc953a643a37223792c1d5969409559ee72bb4dee77ce1754ed183ed4d5a30da`.
+root-managed Podman and builds [dnsfilter v1.0.0](https://github.com/dryaf/dnsfilter/releases/tag/v1.0.0)
+at commit `ce31607b692053742745d29cb282612fbd72ab7b`.
+The [source archive](https://codeload.github.com/dryaf/dnsfilter/tar.gz/ce31607b692053742745d29cb282612fbd72ab7b)
+has SHA-256 `688a831dca857e481cb8e81384e5d2336c9dbbddcf210e5234184cb9d7a030da`.
 The build checks the archive before extraction. The Go 1.27.5 builder and
 Distroless runtime are pinned by digest in `Dockerfile`. This project retains
 `x/net` v0.65.0, `x/sys` v0.51.0, `x/crypto` v0.61.0 and `x/text` v0.45.0 with
-explicit checksums. The v0.9.1 source already pins `x/sync` v0.25.0. The build
+explicit checksums. The v1.0.0 source already pins `x/sync` v0.25.0. The build
 verifies the downloads, runs upstream tests offline and checks that the resulting
 module files stay unchanged. No Go toolchain runs directly on the host.
 The server build context contains only this pinned recipe.
@@ -157,13 +157,14 @@ The build is capped at 1 GiB of memory. Allow additional RAM for the OS and disk
 space for the Go builder image and build cache. Even with storage disabled,
 the executable includes SQLite. The offline Go steps use one worker, a 512 MiB
 soft Go memory limit per process and matching compiler flags to reuse the
-dependencies built during tests. The DNS service keeps its separate 256 MiB limit.
+dependencies built during tests. The DNS service has a 768 MiB limit in full mode and 256 MiB in lightweight mode.
 
 The `wireguard-dnsfilter.service` system unit supervises Podman. The DNS process runs
 inside a container as UID/GID 65532, with a read-only filesystem, all capabilities
-dropped, no privilege escalation, and memory/PID limits. Its only host file mount is
-the read-only DNS configuration. Host networking preserves client addresses. No SSH
-agent, private keys or container engine socket are mounted into the DNS container.
+dropped, no privilege escalation, and memory/PID limits. The DNS configuration is read-only.
+Full mode mounts the data volume and, when configured, read-only HTTPS credentials.
+Host networking preserves client addresses. The DNS container receives no SSH
+agent, WireGuard keys or container engine socket.
 
 DNS listens on port **1053**, protected on both IPv4 and IPv6 to allow only `wg0`
 and loopback. The application additionally restricts clients to the configured VPN
@@ -184,7 +185,9 @@ changes, use `make dnsfilter-enable-malware`, `make dnsfilter-disable-malware`,
 and `make dnsfilter-disable-ads`. The playbook also accepts boolean
 `dnsfilter_block_malware`, `dnsfilter_block_porn` and `dnsfilter_block_ads` variables
 as explicit setup overrides. Without overrides, later setup runs preserve the flags
-from the installed configuration. First installation defaults to malware on, porn and ads off.
+from the installed configuration. A new full installation enables malware and
+ad filtering. A new lightweight installation enables only malware filtering.
+Adult filtering is opt-in in both modes.
 For example, direct noninteractive execution also supports:
 
 ```shell
@@ -229,7 +232,7 @@ may log from a separate scope. Historical container entries remain available aft
 a managed restart, subject to the system journal's retention policy.
 No new logging endpoint or public metrics port is exposed.
 
-On v0.9.1 the journal omits individual DNS decisions. Keep old logs private.
+On v1.0.0 the journal omits individual DNS decisions. Keep old logs private.
 Legacy `blocked_total` includes NXDOMAIN and excludes cache hits. Prefer
 `confirmed_blocks_total` (explicit policy evidence), `inferred_blocks_total`
 (e.g. unspecified addresses from filtering resolvers) and `resolution_failures_total`.
@@ -237,7 +240,7 @@ Test known domains from a peer to confirm the policy actually in use.
 
 ### DNS-only upgrades
 
-Both v0.1.0 and v0.9.0 can upgrade directly to v0.9.1. The previous WireGuard
+Lightweight v0.1.0, v0.9.0 and v0.9.1 installations can upgrade directly to v1.0.0. The previous WireGuard
 build of v0.9.0 already used Go 1.27.5 and `x/net` v0.65.0, covering
 [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051). The new upstream revision
 and image labels still trigger one DNS restart. The configuration is unchanged.
@@ -270,7 +273,7 @@ release discovery API. Ansible `--check` also stops at the preview.
    context. Allow room for the build cache, two recovery sets and one pending
    archive. Until cutover the original service keeps running.
 3. Validators get a read-only bind of the original YAML, no network and the
-   service's non-root restrictions. v0.1.0 supports `-checkConfig` only. v0.9.1
+   service's non-root restrictions. v0.1.0 supports `-checkConfig` only. v1.0.0
    also runs `-checkPolicy`. Upstream `-checkGateway -wg` requires port 53.
    Instead the project verifies the wildcard listener on 1053, loopback metrics,
    the actual wg0 network and both managed port 53 DNAT rules with read-only checks.
@@ -278,7 +281,8 @@ release discovery API. Ansible `--check` also stops at the preview.
    peer, key, routing, unrelated firewall, SSH or system resolver change is part
    of this operation.
 4. Before replacing the unit the module verifies the old service and saves its
-   exact unit, configuration and OCI archive with checksums. It validates the
+   exact unit, configuration and OCI archive with checksums. Full mode also
+   stops the writer and saves a verified SQLite snapshot before activation. It validates the
    archive's manifest, configuration ID and layer digests. The replacement unit
    differs only in the image ID. No systemd enablement change is required.
 5. The host checks the managed container name, ID, image, label, socket owner,
@@ -322,7 +326,8 @@ To reverse a successful switch, run `make dnsfilter-rollback`, then
 `make dnsfilter-status` and the peer checks above. The newest verified previous
 image and matching service unit are used. A missing image can be reloaded from
 the local archive without downloading anything. The current policy must validate
-with that image. This preserves even changes made since the upgrade. A healthy
+with that image. The current YAML flags stay in place. In full mode the
+database reverts to the snapshot from before the image change. A healthy
 displaced release is itself saved, so another rollback can reverse the switch.
 Check the preview with `./scripts/container dnsfilter-rollback --check` if unsure.
 
@@ -353,28 +358,144 @@ the installed version and health before retrying. If checksums, unit ownership o
 recovery checks fail, keep the evidence and resolve the reported problem before
 retrying. Never substitute a mutable image tag or delete the recovery tree.
 
-### Optional v0.9.1 features and future updates
+### Full DNS filtering
 
-This integration uses upstream filtering and in-memory counters. The release
-workflow rejects optional configuration sections, including explicitly disabled
-ones. Keep the existing DNS-only YAML. The container has no writable state mount.
+New `DNSFILTER=yes` installations use full mode. The service runs with a read-only
+root filesystem and an isolated writable directory, `/var/lib/wireguard-dnsfilter`
+(UID/GID 65532, mode 0700). It stores SQLite schema 7, rules, profiles, list
+revisions, update history and 90 days of anonymous hourly counts. Collection of
+blocked upstream hostnames is off. Protect the volume and recovery copies.
 
-- [SQLite and recovery](https://github.com/dryaf/dnsfilter/blob/v0.9.1/docs/operations.md)
-  use schema 6. Future storage support needs a dedicated writable directory for
-  UID 65532, space checks and an independent verified backup including committed
-  WAL data after stopping the writer **before** installing any candidate that
-  could start. Rehearse migrations privately and restore matching state on
-  rollback. The upstream standalone installer has a snapshot timing limitation.
-- [Public lists and scheduled updates](https://github.com/dryaf/dnsfilter/blob/v0.9.1/docs/local-filtering.md),
-  [network profiles](https://github.com/dryaf/dnsfilter/blob/v0.9.1/docs/profiles.md)
-  and [persistent statistics](https://github.com/dryaf/dnsfilter/blob/v0.9.1/docs/statistics.md)
-  require storage. Plan list bootstrap, retention and access controls before
-  collecting sensitive blocked hostnames.
-- The [private dashboard and HTTPS administration](https://github.com/dryaf/dnsfilter/blob/v0.9.1/docs/dashboard.md)
-  require separate VPN-only access design, peer isolation, TLS and credentials
-  for administration. Independently verify web firewall restrictions even when
-  upstream setup reports no changes. No web ports are added here. Treat doctor
-  output as untrusted until the process owning the metrics socket is verified.
+The first setup uses a one-off Podman process to download the
+[HaGeZi Normal preset](https://github.com/dryaf/dnsfilter/blob/v1.0.0/docs/local-filtering.md).
+Allow outbound DNS to `1.1.1.1:53` for list bootstrap and HTTPS to the list CDN
+and upstream resolvers. The importer takes the SQLite lock and opens no listeners.
+If it fails, check outbound connectivity and retry setup. The policy check runs
+without networking against a private copy. Hybrid mode answers list matches locally
+and checks misses with Cloudflare and AdGuard over HTTPS when ads are enabled.
+The service refreshes the list daily and retries failures after 30 minutes.
+Disabling ads skips the list and ad resolver. Custom rules can still apply.
+
+When wg0 has no gateway address yet, setup starts and verifies DNS first, applies
+WireGuard, then enables web listeners. A failed web start falls back to DNS with
+the web section removed. Check the service log, correct the error and repeat
+server setup. On boot the full service starts after wg-quick. Keep TCP 18081 and
+18443 free at the VPN gateway and closed to the Internet. The service installs
+destination-specific input guards even without UFW.
+
+Connect a peer and visit `http://10.99.0.1:18081/` using the gateway IP from its
+profile. The page uses WireGuard for transport privacy. It shows activity for
+the source tunnel address, including up to 50 blocked names for 15 minutes in
+memory. Devices sharing one tunnel address share this view. The service resets
+this history on restart. Admins can review domain exception requests only when
+HTTPS administration is configured.
+
+The peer manager reserves retired addresses in `/etc/wireguard/.dnsfilter-reserved`
+when a DNS volume exists, including after switching to lightweight mode. This
+prevents a new device inheriting admin access, profiles or history. Before manually
+releasing an address, remove its admin grant and profile assignments, restart DNS
+to clear memory and review any backups that could restore these permissions. Edit
+the reservation file only when no peer changes are in progress.
+
+### Enable HTTPS administration
+
+With full mode running, enroll the administrator’s device and point a dedicated
+DNS hostname such as `admin.example.com` at the VPN gateway. In an interactive
+terminal on your computer, run the following command using your usual SSH agent.
+
+```bash
+make dnsfilter-admin-setup
+```
+
+1. Select the inventory server if there is more than one. Enter the DNS hostname
+   without a scheme, port or path. Select your device’s VPN IP from the list of
+   enrolled individual IPv4 addresses. Check the address in the device’s WireGuard
+   profile. Selecting a different peer replaces the previous administrator grant.
+2. Select a certificate source as described below. Keep all public web ports closed.
+3. Enter and confirm a unique single-line password of 12 to 1024 bytes. Input is
+   hidden. You can retry invalid or mismatched entries at the same prompt. When
+   a hash exists, press Enter to keep it. If you exit after Certbot issues a
+   certificate, rerun setup with the same hostname and choose `certbot` to skip
+   the DNS challenge. The controller sends a new password over verified SSH
+   to the running filter’s `-hashPassword` command on standard input. The private
+   key stays on the server. Keep passwords and private keys out of inventory.
+4. Open `https://admin.example.com:18443/admin` with your own hostname from the
+   selected device while connected to WireGuard. Confirm another peer cannot
+   reach the page. Check `make dnsfilter-status` for the administration origin.
+   The [dashboard guide](https://github.com/dryaf/dnsfilter/blob/v1.0.0/docs/dashboard.md)
+   covers profiles, schedules, list management and exception requests.
+
+The command uses the installed image and saved DNS policy. Changes briefly
+restart DNS and trigger UDP/TCP checks. If startup fails, the transaction attempts
+to restore the previous credentials, policy and service unit. Certbot issuance
+and packages are separate and remain on the server.
+
+#### Certificates and renewal
+
+- **certbot** copies the gateway’s existing `/etc/letsencrypt/live/<hostname>/fullchain.pem`
+  and `privkey.pem`. After a renewal, rerun setup and select `certbot` to deploy the
+  updated pair before the old one expires.
+- **installed** reuses `admin.crt` (full chain) and `admin.key` (unencrypted key)
+  under `/etc/wireguard-dnsfilter/admin`. For externally issued certificates,
+  provision that directory as root, group 65532, mode 0750 and the files as root,
+  group 65532, mode 0640. Keep unrelated files out of this read-only mount.
+  Ensure the selected device trusts the issuer.
+- **issue** runs [Certbot’s manual DNS challenge](https://eff-certbot.readthedocs.io/en/stable/using.html#manual).
+  When no pair exists, setup offers this option directly. Approving it installs
+  Certbot from the gateway’s package repositories if needed. Follow the prompts
+  and publish the exact TXT value at `_acme-challenge.<hostname>`. Leave the
+  gateway A record in place. Wait for the TXT record to propagate before continuing.
+  Public certificates disclose the hostname in certificate transparency logs.
+  **Manual DNS challenges do not renew automatically.** Rerun setup and choose
+  `issue` before expiry, or use a DNS provider plugin for automated issuance and
+  renewal. Expired credentials can prevent DNS startup.
+
+#### Retrying a failed DNS challenge
+
+If Certbot reports `NXDOMAIN` or an incorrect TXT value, rerun
+`make dnsfilter-admin-setup`. Leave Certbot open at the DNS prompt. Update the
+TXT record with the value from **this run**. For `admin.example.com` in a DNS
+editor that appends `example.com`, the record name is `_acme-challenge.admin`.
+Keep the A record unchanged.
+
+In another terminal, substitute your full hostname in both commands.
+
+```bash
+dig @1.1.1.1 +short TXT _acme-challenge.admin.example.com.
+dig @8.8.8.8 +short TXT _acme-challenge.admin.example.com.
+```
+
+Wait until both answers include the current value before pressing Enter.
+Other resolvers may still have cached older answers until the previous TTL
+expires. Remove the challenge TXT value after successful issuance.
+
+#### Inventory settings and revocation
+
+The guided command saves the grant on the gateway and leaves inventory unchanged.
+If you also use `dnsfilter_admin_peer` and `dnsfilter_admin_hostname` in inventory,
+keep both aligned with your choices. A later server setup applies those values.
+Removing both inventory settings preserves the saved grant. To revoke access,
+remove the hostname, set `dnsfilter_admin_peer=disabled` and run
+`DNSFILTER=yes make vpn-server-setup` before retiring the device. Confirm that
+administration is off and remove the override.
+
+### SQLite upgrades and recovery
+
+Use `make dnsfilter-upgrade` to change the binary of an existing full installation.
+Server setup reuses its installed image. Before cutover, the release workflow runs
+`-checkPolicy` on a disposable copy, stops the writer and uses the installed binary's
+`-backupDatabase` to create a verified snapshot including committed WAL data. Allow
+space for the 512 MiB temporary validation filesystem, database growth and backups.
+Back up the recovery sets and admin credentials separately on protected storage.
+An image upgrade snapshot does not replace regular off-host backups.
+
+A rollback keeps current YAML settings and restores the matching SQLite snapshot.
+Later dashboard changes and statistics roll back too. The displaced volume stays
+under `/var/lib/wireguard-dnsfilter.previous-*` for manual recovery. Keep the
+database and its journals together. Never copy just the main file of a running
+database. Changing modes or changing listener bindings can make an old recovery
+unit incompatible. Review `./scripts/container dnsfilter-rollback --check` before
+a manual rollback.
 
 For a later release, review the release notes and compatibility first. Update the
 Dockerfile archive URL, SHA-256, OCI revision and version together. Resolve and

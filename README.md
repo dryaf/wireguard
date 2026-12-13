@@ -1,8 +1,8 @@
 # Set up a hardened WireGuard VPS
 
-Follow these steps to install **WireGuard, a DNS malware filter, a firewall,
+Follow these steps to install **WireGuard, a private DNS filter, a firewall,
 SSH hardening, Fail2Ban and automatic security updates** on a fresh VPS.
-Adult sites and ads remain allowed by default. No setup can promise perfect security; see the
+New DNS installs block malware, ads and trackers. Adult filtering is opt-in. No setup can promise perfect security; see the
 [security review](docs/SECURITY-REVIEW.md) for remaining findings and test limits.
 
 You need:
@@ -91,7 +91,7 @@ If your provider has a separate firewall, allow these incoming connections:
 | 9999 | UDP | Rosenpass clients only, including roaming devices |
 | 51820 | UDP | Your VPN devices; usually any source for roaming/mobile devices |
 
-Keep other incoming ports closed. **Do not expose ports 53, 1053, 18080 or 8080.**
+Keep other incoming ports closed. **Do not expose ports 53, 1053, 8080, 18080, 18081 or 18443.**
 Allow outgoing connections for package downloads and DNS. If your administrator IP
 changes, update the provider's SSH firewall rule before reconnecting.
 
@@ -182,8 +182,8 @@ This configures:
   whenever WireGuard starts, including after a reboot or interface rename.
 - **AppArmor compatibility:** where a distribution WireGuard profile is enabled,
   setup installs and checks a confined firewall hook before starting the VPN.
-- **dnsfilter:** malware blocking through Cloudflare's malware resolver. Adult and
-  advertisement filtering are off on first installation. Ordinary DNS queries from VPN clients go through
+- **dnsfilter** combines HaGeZi Normal with the Cloudflare malware and AdGuard
+  resolvers. Ordinary DNS queries from VPN clients go through
   the filter, including requests addressed to another resolver such as `8.8.8.8`.
 - **SSH hardening:** key-only access, restricted to your inventory user. In this guide,
   `root` remains accessible by key. Password login, compression and agent forwarding are off.
@@ -356,9 +356,10 @@ Run these **on your computer, in the project directory**:
 | VPN status | `make vpn-server-status` |
 | Check forwarding, routing, firewall/NAT and DNS after reboot/upgrade | `make vpn-check` |
 | Follow logs; exit with Ctrl+C | `make vpn-monitor` |
+| Configure VPN-only HTTPS administration | `make dnsfilter-admin-setup` |
 | Compare installed DNS with the project pin | `make dnsfilter-check-update` |
 | Upgrade only the DNS filter | `make dnsfilter-upgrade` |
-| Restore the previous DNS image and unit | `make dnsfilter-rollback` |
+| Restore the previous DNS image, unit and SQLite snapshot | `make dnsfilter-rollback` |
 | DNS filter health, settings and counters | `make dnsfilter-status` |
 | Latest 100 DNS filter log entries | `make dnsfilter-logs` |
 | Follow DNS filter logs; exit with Ctrl+C | `make dnsfilter-monitor` |
@@ -377,11 +378,38 @@ Existing servers need one setup run with the updated project to install automati
 WAN detection: `DNSFILTER=yes make vpn-server-setup` if using the DNS filter.
 This also runs package updates. An interface settings change can briefly restart the VPN. Audit and migrate legacy peers first.
 
+### DNS dashboards and installation modes
+
+New `DNSFILTER=yes` installations get a personal dashboard at
+`http://10.99.0.1:18081/` over WireGuard. Use your actual gateway IP. Each peer
+can see its own recent blocks for up to 15 minutes. SQLite stores anonymous hourly
+counts, rules, profiles and refreshed blocklists. Persistent collection of blocked
+hostnames stays off.
+
+For the **HTTPS admin dashboard**, point a DNS hostname to the VPN gateway and
+enroll your administrator device. Run `make dnsfilter-admin-setup` from an
+interactive terminal. Pick the device’s tunnel IP, choose an existing certificate
+or complete a Certbot DNS challenge, and set a password. Manual DNS challenges
+require manual renewal. See [Enable HTTPS administration](docs/OPERATIONS.md#enable-https-administration)
+for certificate paths, renewal and revocation. Administration includes per-device
+policies, scheduled rules, diagnostics and exception requests.
+
+| Setup choice | Command |
+| --- | --- |
+| New full installation or keep the existing mode | `DNSFILTER=yes make vpn-server-setup` |
+| Enable full mode on an existing installation | `DNSFILTER=yes DNSFILTER_MODE=full make vpn-server-setup` |
+| Upstream filtering without web listeners or active SQLite storage | `DNSFILTER=yes DNSFILTER_MODE=lightweight make vpn-server-setup` |
+
+Switching modes preserves category choices. If ads were off, run
+`make dnsfilter-enable-ads` after switching to full mode to enforce the hybrid list.
+Lightweight mode retains any existing database on disk. Remove admin inventory
+settings before switching to lightweight mode. See [storage and peer address reuse](docs/OPERATIONS.md#full-dns-filtering).
+
 ### Upgrade DNS only
 
 For a server already running this project's DNS filter, use the same local checkout,
 inventory and SSH agent you use for other commands. This checkout pins
-[dnsfilter v0.9.1](https://github.com/dryaf/dnsfilter/releases/tag/v0.9.1).
+[dnsfilter v1.0.0](https://github.com/dryaf/dnsfilter/releases/tag/v1.0.0).
 Run the read-only comparison first. It checks the reviewed project version locally
 against each server, without looking up a moving release tag.
 
@@ -402,20 +430,21 @@ time every 30 seconds while waiting for Ansible. Keep the terminal open.
 The installed DNS service keeps running during the build. A change briefly restarts DNS and resets
 in-memory counters. Repeating the upgrade skips the build and restart. Your
 configuration, filtering choices, peers, keys, routing and system DNS stay in place.
-Storage, public lists, profiles, persistent statistics and web interfaces stay off.
+An image upgrade preserves the installed mode. Full mode backs up SQLite before switching.
 Check `healthy`, both VPN redirects and the UDP/TCP queries from a connected peer
 in step 6, using your actual VPN gateway and expected filtering policy.
 
 A failed switch automatically attempts to restore and verify the previous service.
 To undo a **successful** change, run `make dnsfilter-rollback` and then
-`make dnsfilter-status`. Rollback keeps your current filtering choices. If a
+`make dnsfilter-status`. Rollback keeps current YAML flags and restores the previous
+SQLite snapshot in full mode, including its rules, profiles and statistics. If a
 deployment was interrupted or recovery failed, keep the lock and backups and
 follow [DNS recovery](docs/OPERATIONS.md#dns-recovery).
 
 ### Change DNS filtering
 
 Run these **on your computer, in the project directory**, after installing with
-`DNSFILTER=yes`. Each change applies to **all VPN clients**; existing profiles keep working.
+`DNSFILTER=yes`. These commands change the gateway defaults for all VPN clients. DNS profiles can override them for individual devices. Existing WireGuard profiles keep working.
 
 | Filter | Enable blocking | Disable blocking |
 | --- | --- | --- |
@@ -433,17 +462,17 @@ The upstream policies overlap: [Cloudflare's adult-content resolver](https://dev
 also blocks malware, and [AdGuard's default resolver](https://adguard-dns.io/kb/general/dns-providers/#default)
 blocks ads, trackers and phishing. Disabling the malware flag does not override
 protection provided by another enabled resolver. All three flags must be off to
-select only the unfiltered resolver.
+select only the unfiltered resolver. Explicit local rules and per-device policies can still apply.
 
 ### Check filtering from a client
 
 Run `make dnsfilter-status` before and after the connected peer tests in step 6.
-On v0.9.1, `admitted_requests_total` counts accepted questions and
+On v1.0.0, `admitted_requests_total` counts accepted questions and
 `inferred_blocks_total` includes filtering replies such as `0.0.0.0`.
 An NXDOMAIN response alone does not establish a block. Counters cover all clients.
 
 `make dnsfilter-monitor` follows service events. `make dnsfilter-logs` shows recent
-history. Both read the first inventory server. v0.9.1 omits the old per-client
+history. Both read the first inventory server. v1.0.0 omits the old per-client
 block messages. Older journal entries can still contain domains and client IPs.
 
 ### Dependency maintenance

@@ -7,7 +7,7 @@ allowed_clients:
   - {{ wireguard_address | wireguard_network }}
 filter_malware: {{ dnsfilter_block_malware | default((dnsfilter_saved_policy | default({})).get('filter_malware', true)) | lower }}
 filter_porn: {{ dnsfilter_block_porn | default((dnsfilter_saved_policy | default({})).get('filter_porn', false)) | lower }}
-filter_ads: {{ dnsfilter_block_ads | default((dnsfilter_saved_policy | default({})).get('filter_ads', false)) | lower }}
+filter_ads: {{ dnsfilter_block_ads | default((dnsfilter_saved_policy | default({})).get('filter_ads', dnsfilter_full | default(true))) | lower }}
 whitelist: []
 resolver_unfiltered:
   name: cloudflare
@@ -25,3 +25,24 @@ resolver_anti_ads:
   name: adguard
   addr: 94.140.14.14:443
   url: https://dns.adguard-dns.com/dns-query
+{% if dnsfilter_full | default(true) %}
+database:
+  enabled: true
+  path: /var/lib/dnsfilter/dnsfilter.db
+statistics:
+  hourly: true
+  upstream_observations: false
+profiles:
+  enabled: true
+blocklists:
+  mode: hybrid
+  seed_presets: [hagezi-normal]
+  update_interval: 24h
+  retry_interval: 30m
+  bootstrap_dns: 1.1.1.1:53
+dashboard:
+  enabled: true
+  listen_addr: {{ wireguard_address | wireguard_gateway }}:18081
+  history_size: 50
+  history_ttl: 15m
+{% endif %}

@@ -1,0 +1,151 @@
+---
+- name: Check newly requested dashboard ports before changing DNS or routing
+  ansible.builtin.command:
+    argv: [ss, -H, -ltn, "sport = :{{ item.port }}"]
+  loop:
+    - {port: 18081, requested: true, installed: "{{ dnsfilter_saved_policy.get('dashboard', {}).get('enabled', false) }}"}
+    - {port: 18443, requested: "{{ dnsfilter_admin_ip | length > 0 }}", installed: "{{ dnsfilter_saved_policy.get('dashboard', {}).get('admin', {}).get('enabled', false) }}"}
+  when: item.requested and (not item.installed or dnsfilter_previous_service.state | default('') != 'running')
+  register: dnsfilter_web_port
+  changed_when: false
+
+- name: Keep existing web listeners untouched
+  ansible.builtin.assert:
+    that: item.stdout | trim | length == 0
+    fail_msg: "Dashboard TCP port {{ item.item.port }} is already in use. Existing listeners were left unchanged."
+  loop: "{{ dnsfilter_web_port.results }}"
+  loop_control:
+    label: "{{ item.item.port }}"
+  when: item is not skipped
+
+- name: Inspect the service data directory
+  ansible.builtin.stat:
+    path: /var/lib/wireguard-dnsfilter
+    follow: false
+  register: dnsfilter_data
+
+- name: Require a dedicated private service directory
+  ansible.builtin.assert:
+    that:
+      - not dnsfilter_data.stat.exists or (dnsfilter_data.stat.isdir and dnsfilter_data.stat.uid == 65532 and dnsfilter_data.stat.mode == '0700')
+      - not dnsfilter_existing_full or dnsfilter_data.stat.exists
+    fail_msg: 'Check the managed DNS data directory and backups before proceeding.'
+
+- name: Create the private SQLite volume
+  ansible.builtin.file:
+    path: /var/lib/wireguard-dnsfilter
+    state: directory
+    owner: '65532'
+    group: '65532'
+    mode: '0700'
+  when: not dnsfilter_data.stat.exists
+
+- name: Check for an initialized database
+  ansible.builtin.stat:
+    path: /var/lib/wireguard-dnsfilter/dnsfilter.db
+    follow: false
+    get_checksum: false
+    get_mime: false
+  register: dnsfilter_db
+
+- name: Never silently replace a missing or unsafe database
+  ansible.builtin.assert:
+    that:
+      - not dnsfilter_existing_full or dnsfilter_db.stat.exists
+      - not dnsfilter_db.stat.exists or (dnsfilter_db.stat.isreg and dnsfilter_db.stat.uid == 65532 and dnsfilter_db.stat.mode == '0600')
+
+- name: Inspect private admin directory
+  ansible.builtin.stat:
+    path: /etc/wireguard-dnsfilter/admin
+    follow: false
+  register: dnsfilter_admin_dir
+  failed_when: >-
+    not dnsfilter_admin_dir.stat.isdir | default(false)
+    or dnsfilter_admin_dir.stat.uid != 0 or dnsfilter_admin_dir.stat.gid != 65532
+    or dnsfilter_admin_dir.stat.mode != '0750'
+  when: dnsfilter_admin_ip | length > 0 and not dnsfilter_admin_change | default(false)
+
+- name: Require an enrolled administrator with a dedicated WireGuard address
+  ansible.builtin.command:
+    argv: [wg, show, wg0, allowed-ips]
+  register: dnsfilter_peer_addresses
+  changed_when: false
+  no_log: true
+  failed_when: dnsfilter_peer_addresses.rc != 0 or (dnsfilter_admin_ip ~ '/32') not in dnsfilter_peer_addresses.stdout.split()
+  when: dnsfilter_admin_ip | length > 0 and (not dnsfilter_update_only | default(false) or dnsfilter_admin_change | default(false))
+
+- name: Check externally provisioned HTTPS credentials without reading them
+  ansible.builtin.stat:
+    path: "/etc/wireguard-dnsfilter/admin/{{ item }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+  loop: [admin.hash, admin.key, admin.crt]
+  register: dnsfilter_credential
+  failed_when: >-
+    not dnsfilter_credential.stat.isreg | default(false)
+    or dnsfilter_credential.stat.uid != 0 or dnsfilter_credential.stat.gid != 65532
+    or dnsfilter_credential.stat.mode != '0640'
+  when: dnsfilter_admin_ip | length > 0 and not dnsfilter_admin_change | default(false)
+
+- name: Check whether the VPN gateway can already accept web listeners
+  ansible.builtin.command:
+    argv: [ip, -j, -4, address, show]
+  register: dnsfilter_addresses
+  changed_when: false
+
+- name: Defer dashboard binding until the first successful WireGuard apply
+  ansible.builtin.set_fact:
+    dnsfilter_defer_web: >-
+      {{ dnsfilter_runtime_settings.dashboard_addr.split(':')[0] not in
+         (dnsfilter_addresses.stdout | from_json | selectattr('ifname', 'equalto', 'wg0') |
+          map(attribute='addr_info') | flatten | map(attribute='local') | list) }}
+
+- name: Require active VPN for a dashboard policy change
+  ansible.builtin.assert:
+    that: not dnsfilter_defer_web or not dnsfilter_update_only | default(false)
+
+- name: Prepare the restricted DNS validation container
+  ansible.builtin.set_fact:
+    dnsfilter_check_args:
+      - podman
+      - run
+      - --rm
+      - --pull=never
+      - --read-only
+      - --user=65532:65532
+      - --cap-drop=ALL
+      - --security-opt=no-new-privileges
+      - --pids-limit=128
+      - --memory=768m
+      - "--mount=type=bind,src={{ dnsfilter_stage.path }}/config.yml,dst=/etc/dnsfilter.yml,readonly"
+
+# A newly created hybrid policy cannot start until it has a usable revision.
+# The stopped, offline importer never opens DNS or web listeners.
+- name: Download HaGeZi Normal before first activation or retry an incomplete import
+  ansible.builtin.command:
+    argv: >-
+      {{ dnsfilter_check_args + ['--network=host', '--mount=type=bind,src=/var/lib/wireguard-dnsfilter,dst=/var/lib/dnsfilter',
+         dnsfilter_image_id, '-configFile', '/etc/dnsfilter.yml', '-offline', '-recoverLists', '-admin', 'refresh', 'hagezi-normal'] }}
+  when: not dnsfilter_existing_full
+
+- name: Rehearse hybrid filtering and schema changes on an isolated copy
+  ansible.builtin.command:
+    argv: >-
+      {{ dnsfilter_check_args + ['--network=none', '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=512m',
+         '--mount=type=bind,src=/var/lib/wireguard-dnsfilter,dst=/var/lib/dnsfilter,readonly',
+         dnsfilter_image_id, '-configFile', '/etc/dnsfilter.yml', '-checkPolicy'] }}
+  changed_when: false
+  register: dnsfilter_policy_check
+
+- name: Confirm the binary recognized all managed listeners and storage
+  ansible.builtin.assert:
+    that: (dnsfilter_policy_check.stdout | from_json) == (dnsfilter_runtime_settings | combine({'listen_addr':'0.0.0.0:1053'}))
+
+- name: Stage DNS without web listeners while the gateway address is absent
+  ansible.builtin.copy:
+    content: "{{ dnsfilter_candidate_policy | dict2items | rejectattr('key', 'equalto', 'dashboard') | items2dict | to_nice_yaml }}"
+    dest: "{{ dnsfilter_stage.path }}/bootstrap.yml"
+    mode: '0444'
+  when: dnsfilter_defer_web
+  no_log: true

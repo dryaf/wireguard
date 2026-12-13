@@ -82,12 +82,15 @@
         - name: Mark successful VPN setup
           ansible.builtin.set_fact:
             wireguard_setup_complete: true
+        - name: Activate private web listeners on the new VPN address
+          ansible.builtin.include_tasks: tasks/dnsfilter_dashboard.yml
+          when: dnsfilter_enabled and dnsfilter_defer_web | default(false)
       rescue:
         - name: Remember the VPN setup error
           ansible.builtin.set_fact:
             wireguard_setup_failure: "{{ ansible_failed_result.msg | default('WireGuard setup failed') }}"
         - name: Restore the previous DNS policy if VPN setup failed
-          when: dnsfilter_enabled and dnsfilter_succeeded | default(false)
+          when: dnsfilter_enabled and dnsfilter_succeeded | default(false) and not wireguard_setup_complete
           block:
             - name: Roll back DNS after VPN failure
               ansible.builtin.include_tasks: tasks/rollback_dnsfilter.yml

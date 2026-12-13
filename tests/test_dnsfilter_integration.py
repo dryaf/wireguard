@@ -128,7 +128,7 @@ def check_policy_combinations():
             stack.callback(server.close)
         for ads, porn, malware in itertools.product((False, True), repeat=3):
             config = yaml.safe_load(templates().get_template('dnsfilter.yml.j2').render(
-                wireguard_address='10.99.0.1/24', dnsfilter_block_ads=ads,
+                dnsfilter_full=False, wireguard_address='10.99.0.1/24', dnsfilter_block_ads=ads,
                 dnsfilter_block_porn=porn, dnsfilter_block_malware=malware))
             for key, role in (('resolver_unfiltered', 'unfiltered'), ('resolver_anti_malware', 'malware'),
                               ('resolver_anti_porn', 'family'), ('resolver_anti_ads', 'ads')):
@@ -172,13 +172,96 @@ def check_policy_combinations():
                 print(f'PASS: UDP/TCP policy ads={ads}, porn={porn}, malware={malware}; private logs and cached counters')
 
 
+def check_full_service():
+    """Exercise the real SQLite, hybrid list and web paths without public DNS."""
+    import datetime
+    import http.client
+    import ssl
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from dnsfilter import setup_policy
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        path = root / 'config.yml'
+        config = yaml.safe_load(templates().get_template('dnsfilter.yml.j2').render(wireguard_address='10.99.0.1/24'))
+        config = setup_policy(config, {}, '10.99.0.2', 'admin.example.test')
+        path.write_text(yaml.safe_dump(config))
+
+        def command(*args):
+            return subprocess.check_output([BINARY, '-configFile', str(path), *args], text=True)
+
+        report = json.loads(command('-checkConfig'))
+        assert report['admin_addr'] == '10.99.0.1:18443' and report['database_path'] == '/var/lib/dnsfilter/dnsfilter.db'
+        config['database']['path'] = str(root / 'dnsfilter.db')
+        config['allowed_clients'] = ['127.0.0.0/8']
+        config['dashboard']['listen_addr'] = '127.0.0.1:18081'
+        admin = config['dashboard']['admin']
+        admin.update(listen_addr='127.0.0.1:18443', allowed_clients=['127.0.0.1/32'])
+        for key in ('tls_key_file', 'tls_cert_file', 'password_hash_file'):
+            admin[key] = str(root / key)
+        pem = serialization.Encoding.PEM
+        key = ec.generate_private_key(ec.SECP384R1())
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, 'admin.example.test')])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(1).not_valid_before(now - datetime.timedelta(minutes=1))
+                .not_valid_after(now + datetime.timedelta(hours=1))
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName('admin.example.test')]), critical=False)
+                .sign(key, hashes.SHA384()))
+        Path(admin['tls_cert_file']).write_bytes(cert.public_bytes(pem))
+        Path(admin['tls_key_file']).write_bytes(key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        Path(admin['password_hash_file']).write_bytes(subprocess.check_output([BINARY, '-hashPassword'], input=b'fixture-only-password\n'))
+        for secret in ('tls_key_file', 'password_hash_file'):
+            Path(admin[secret]).chmod(0o600)
+        config['blocklists'].update(seed_presets=[], import_dir=temporary)
+        (root / 'list.txt').write_text('denied.example.test\n')
+        path.write_text(yaml.safe_dump(config))
+        for args in [('add', 'fixture', 'domains', 'file:list.txt'), ('refresh', 'fixture'), ('enable', 'fixture')]:
+            command('-offline', '-recoverLists', '-admin', *args)
+        command('-checkPolicy')
+        with subprocess.Popen([BINARY, '-configFile', str(path)]) as process:
+            try:
+                for _ in range(100):
+                    assert process.poll() is None
+                    try:
+                        with urllib.request.urlopen('http://127.0.0.1:18080/health', timeout=1):
+                            break
+                    except OSError:
+                        time.sleep(.05)
+                for transport in ('udp', 'tcp'):
+                    assert query('denied.example.test', transport)[0] == 3
+                with urllib.request.urlopen('http://127.0.0.1:18081/', timeout=2) as page:
+                    assert b'denied.example.test' in page.read()
+                context = ssl.create_default_context(cafile=admin['tls_cert_file'])
+                for peer, expected in [('127.0.0.1', 200), ('127.0.0.2', 403)]:
+                    with socket.create_connection(('127.0.0.1', 18443), timeout=3, source_address=(peer, 0)) as conn:
+                        with context.wrap_socket(conn, server_hostname='admin.example.test') as secure:
+                            secure.sendall(b'GET /admin HTTP/1.1\r\nHost: admin.example.test:18443\r\nConnection: close\r\n\r\n')
+                            response = http.client.HTTPResponse(secure)
+                            response.begin()
+                            assert response.status == expected, response.status
+                            response.read()
+                command('-checkPolicy')
+                command('-admin', 'profiles')
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+        command('-backupDatabase', str(root / 'snapshot.db'))
+        command('-restoreDatabase', str(root / 'snapshot.db'))
+        assert json.loads(command('-offline', '-admin', 'statistics'))
+        assert not json.loads(command('-offline', '-admin', 'observations'))
+        print('PASS: hybrid DNS, personal page, HTTPS administrator isolation, profiles and SQLite recovery')
+
+
 def main():
     with contextlib.ExitStack() as stack, tempfile.TemporaryDirectory() as temporary:
         upstreams = {}
         for role in ("unfiltered", "malware", "family"):
             upstreams[role] = Upstream(role)
             stack.callback(upstreams[role].close)
-        config = yaml.safe_load(templates().get_template("dnsfilter.yml.j2").render(wireguard_address="10.99.0.1/24"))
+        config = yaml.safe_load(templates().get_template("dnsfilter.yml.j2").render(dnsfilter_full=False, wireguard_address="10.99.0.1/24"))
         for name, role in (("resolver_unfiltered", "unfiltered"), ("resolver_anti_malware", "malware"), ("resolver_anti_porn", "family")):
             config[name] = {"name": role, "protocol": "udp", "addr": f"127.0.0.1:{upstreams[role].port}"}
         config_file = Path(temporary) / "config.yml"
@@ -227,5 +310,6 @@ def main():
 if __name__ == "__main__":
     main()
     check_policy_combinations()
+    check_full_service()
     from test_dnsfilter_deployment import run_tests
     run_tests(BINARY)

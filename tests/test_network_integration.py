@@ -455,7 +455,9 @@ assert not any(module.match_whitelist_string(pattern, origin) for pattern in pat
     Path("/etc/ufw/sysctl.conf").write_text("# Integration fixture: no sysctl writes\n")
     dnsfilter_config = Path("/etc/wireguard-dnsfilter/config.yml")
     dnsfilter_config.parent.mkdir(exist_ok=True)
-    dnsfilter_config.write_text("# Fixture marks the managed DNS filter as installed\n")
+    dnsfilter_config.write_text(yaml.safe_dump({"dashboard": {
+        "listen_addr": "10.77.0.1:18081", "admin": {"allowed_clients": ["10.77.0.2/32"]},
+    }}))
     run_command(["ufw", "allow", "53"])
     run_command(["ufw", "allow", "8080/tcp"])
     # Upgrade a running legacy hook with a source-unrestricted masquerade.
@@ -493,9 +495,17 @@ assert not any(module.match_whitelist_string(pattern, origin) for pattern in pat
             inputs = [line for line in rules if line.startswith(f"-A {chain} ")]
             assert inputs[0] == f"-A {chain} -j wg-private-services", inputs
             drops = [line for line in rules if line.startswith("-A wg-private-services ") and line.endswith(" -j DROP")]
-            assert len(drops) == 3, drops
+            assert len(drops) == (5 if executable == "iptables-save" else 3), drops
             inputs = [line for line in rules if line.startswith("-A INPUT ")]
             assert all("wireguard-manager:dnsfilter" in line for line in inputs[:6]), inputs
+            if executable == "iptables-save":
+                guard = [line for line in inputs if "wireguard-manager:dnsfilter-web" in line]
+                assert len(guard) == 4 and all("-d 10.77.0.1/32" in line for line in guard), guard
+                assert all("-i wg0" in line and "-j ACCEPT" in line for line in guard[::2]), guard
+                assert all("-j DROP" in line for line in guard[1::2]), guard
+                assert "--dport 18443" in guard[2] and "-s 10.77.0.2/32" in guard[2], guard
+    run_command([helper, "unprotect-web"])
+    assert "wireguard-manager:dnsfilter-web" not in run_command(["iptables-save", "-t", "filter"])
     run_command([helper, "down"])
     config.unlink()
     run_command(["ip", "link", "delete", "wg0"])

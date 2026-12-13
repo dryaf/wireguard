@@ -28,6 +28,8 @@ LEGACY = "0af7f225b892b32444d9497f581ddcf237c67306"
 SOURCE = "https://github.com/dryaf/dnsfilter"
 RECIPE_LABEL = "io.dryaf.wireguard.recipe"
 IMAGE = r"sha256:[0-9a-f]{64}"
+DATA = Path("/var/lib/wireguard-dnsfilter")
+SERVICE_UID = 65532
 FILES = ("unit", "config.yml", "image.tar")
 
 
@@ -112,21 +114,72 @@ def inspect_image(image):
     return release(config["Labels"])
 
 
-def validate(image, version):
-    # v0.1.0 only understands -checkConfig. No writable state or host network
-    # is available to either validator. Never invoke the standalone -wg setup.
-    args = ("podman", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+def container_args(runtime, data=None, writable=False):
+    args = ["podman", "run", "--rm", "--pull=never", "--network=none", "--read-only",
             "--user=65532:65532", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-            "--pids-limit=128", "--memory=256m",
-            f"--mount=type=bind,src={CONFIG},dst=/etc/dnsfilter.yml,readonly", image)
+            "--pids-limit=128", "--memory=768m" if runtime else "--memory=256m",
+            f"--mount=type=bind,src={CONFIG},dst=/etc/dnsfilter.yml,readonly"]
+    if runtime:
+        args += ["--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=512m",
+                 f"--mount=type=bind,src={data or DATA},dst=/var/lib/dnsfilter" + ("" if writable else ",readonly")]
+    return args
+
+
+def validate(image, version, runtime, data=None):
+    args = container_args(runtime, data)
     flags = ("-checkConfig",) if version == "v0.1.0" else ("-checkConfig", "-checkPolicy")
     for flag in flags:
-        data = json.loads(run(*args, flag, "-configFile", "/etc/dnsfilter.yml"))
-        require(data == {"listen_addr": "0.0.0.0:1053"},
-                "Only DNS on 0.0.0.0:1053 without SQLite, dashboard or admin listeners is supported.")
+        report = json.loads(run(*args, image, flag, "-configFile", "/etc/dnsfilter.yml", timeout=300))
+        require(report == dict(runtime, listen_addr="0.0.0.0:1053"),
+                "DNS listener, dashboard or SQLite path disagrees with managed policy.")
 
 
-def check_redirects(networks):
+def backup_database(path, image, runtime):
+    # The installed binary holds SQLite's exclusive service lock, includes
+    # committed WAL records and checks integrity before publishing the file.
+    with tempfile.TemporaryDirectory(dir=path) as tmp:
+        os.chown(tmp, SERVICE_UID, SERVICE_UID)
+        run(*container_args(runtime, writable=True), f"--mount=type=bind,src={tmp},dst=/backup",
+            image, "-configFile", "/etc/dnsfilter.yml", "-backupDatabase", "/backup/dnsfilter.db", timeout=300)
+        source = Path(tmp) / "dnsfilter.db"
+        info = source.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0, "Invalid DNS database snapshot.")
+        source.rename(path / "dnsfilter.db")
+        os.chown(path / "dnsfilter.db", os.geteuid(), os.getegid())
+        (path / "dnsfilter.db").chmod(0o600)
+
+
+def stage_database(path, directory):
+    db = directory / "dnsfilter.db"
+    shutil.copyfile(path / "dnsfilter.db", db)
+    db.chmod(0o600)
+    os.chown(db, SERVICE_UID, SERVICE_UID)
+    sync(db)
+    os.chown(directory, SERVICE_UID, SERVICE_UID)
+    sync(directory)
+
+
+def restore_database(path):
+    # Never mix a restored database with the candidate's journals. Preserve
+    # the complete old volume, including WAL, for manual recovery.
+    with tempfile.TemporaryDirectory(dir=DATA.parent) as tmp:
+        incoming = Path(tmp) / "incoming"
+        incoming.mkdir(mode=0o700)
+        stage_database(path, incoming)
+        run("systemctl", "stop", NAME, timeout=120)
+        previous = DATA.with_name(f"{DATA.name}.previous-{time.time_ns()}")
+        if DATA.exists():
+            DATA.rename(previous)
+        try:
+            incoming.rename(DATA)
+        except Exception:
+            if previous.exists():
+                previous.rename(DATA)
+            raise
+        sync(DATA.parent)
+
+
+def check_redirects(networks, runtime):
     # -checkGateway -wg requires a port-53 listener. Our wg0 traffic is DNATed.
     interfaces = json.loads(run("ip", "-j", "-4", "address", "show", "dev", "wg0"))
     addresses = [ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}") for interface in interfaces
@@ -134,6 +187,8 @@ def check_redirects(networks):
     allowed = [ipaddress.IPv4Network(n) for n in networks]
     gateways = [a.ip for a in addresses if all(n.prefixlen and n.subnet_of(a.network) for n in allowed)]
     require(len(gateways) == 1, "Check wg0 and allowed_clients. Expected the managed VPN network or its subnets.")
+    if runtime:
+        require(runtime["dashboard_addr"] == f"{gateways[0]}:18081", "Dashboard must bind to the wg0 address.")
     for proto in ("udp", "tcp"):
         try:
             run("iptables", "-w", "10", "-t", "nat", "-C", "PREROUTING", "-i", "wg0", "-p", proto,
@@ -162,17 +217,20 @@ def identity(*images):
     return cid, info["State"]["Pid"]
 
 
-def verify(image):
+def verify(image, runtime):
     for attempt in range(10):
         try:
             cid, pid = identity(image)
             # Host networking means a successful localhost request alone isn't evidence.
-            sockets = run("ss", "-H", "-lntup", "( sport = :1053 or sport = :18080 )")
+            sockets = run("ss", "-H", "-lntup", "( sport = :1053 or sport = :18080 or sport = :18081 or sport = :18443 )")
             owners = {(line.split()[0], line.split()[4]) for line in sockets.splitlines() if f"pid={pid}," in line}
             require(("tcp", "127.0.0.1:18080") in owners and
                     all(any((proto, address) in owners for address in ("*:1053", "0.0.0.0:1053", "[::]:1053"))
                         for proto in ("udp", "tcp")),
                     "DNS and health sockets must belong to this container.")
+            for key in ("dashboard_addr", "admin_addr"):
+                if key in runtime:
+                    require(("tcp", runtime[key]) in owners, "Missing managed VPN dashboard socket.")
             conn = http.client.HTTPConnection("127.0.0.1", 18080, timeout=3)
             try:
                 conn.request("GET", "/health")
@@ -211,7 +269,8 @@ def verified_sets():
 def recovery_set(path, template):
     private(path)
     manifest = json.loads(read(path / "manifest.json"))
-    for name in FILES:
+    files = (*FILES, "dnsfilter.db") if "dst=/var/lib/dnsfilter" in template else FILES
+    for name in files:
         require(digest(read(path / name)) == manifest["checksums"][name],
                 f"Recovery checksum mismatch for {path / name}. Preserve this directory and inspect backups.")
     unit = read(path / "unit")
@@ -238,7 +297,7 @@ def verify_archive(archive, image):
 
 def publish_pending(path, manifest, template):
     (path / "manifest.json").write_text(json.dumps(manifest))
-    for name in (*FILES, "manifest.json"):
+    for name in (*manifest["checksums"], "manifest.json"):
         sync(path / name)
     sync(path)
     recovery_set(path, template)
@@ -261,22 +320,40 @@ def snapshot(unit, image, installed, replacement, params):
                         checksums={name: digest(read(path / name)) for name in FILES})
         require(manifest["checksums"]["config.yml"] == params["config_hash"] and read(UNIT) == unit,
                 "The installed files changed during backup. Inspect the host and retry.")
-        publish_pending(path, manifest, params["unit"])
+        runtime = params.get("runtime", {})
+        try:
+            if runtime:
+                run("systemctl", "stop", NAME, timeout=120)
+                backup_database(path, image, runtime)
+                manifest["checksums"]["dnsfilter.db"] = digest(read(path / "dnsfilter.db"))
+            publish_pending(path, manifest, params["unit"])
+        except Exception:
+            if runtime:
+                run("systemctl", "start", NAME, timeout=120)
+                verify(image, runtime)
+            raise
 
 
-def restore_image(path, template):
+def restore_image(path, template, runtime):
     unit, image, expected = recovery_set(path, template)
     try:
         run("podman", "image", "exists", image)
     except RuntimeError:
         run("podman", "load", "--input", str(path / "image.tar"), timeout=300)
     require(inspect_image(image) == expected, "Saved image metadata does not match the recovery set.")
-    validate(image, expected[0])
+    if runtime:
+        with tempfile.TemporaryDirectory(dir=CONFIG.parent) as tmp:
+            stage_database(path, Path(tmp))
+            validate(image, expected[0], runtime, Path(tmp))
+    else:
+        validate(image, expected[0], runtime)
     return unit, image
 
 
-def activate(unit, image, params):
+def activate(unit, image, params, restore=None):
     require(digest(read(CONFIG)) == params["config_hash"], "DNS configuration changed during deployment.")
+    if restore and params.get("runtime"):
+        restore_database(restore)
     with tempfile.TemporaryDirectory(dir=UNIT.parent) as tmp:
         staged = Path(tmp) / UNIT.name
         staged.write_bytes(unit)
@@ -285,9 +362,10 @@ def activate(unit, image, params):
         os.replace(staged, UNIT)
     sync(UNIT.parent)
     run("systemctl", "daemon-reload")
-    run("systemctl", "reset-failed", NAME)
+    if service_state()["ActiveState"] == "failed":
+        run("systemctl", "reset-failed", NAME)
     run("systemctl", "restart", NAME, timeout=120)
-    verify(image)
+    verify(image, params.get("runtime", {}))
     require(read(UNIT) == unit and digest(read(CONFIG)) == params["config_hash"], "DNS files changed during activation.")
 
 
@@ -323,6 +401,7 @@ def transaction(params, apply):
         private(RECOVERY)
     pending = RECOVERY / "pending"
     rollback = params["operation"] == "rollback"
+    runtime = params.get("runtime", {})
     require(rollback or not pending.exists(), f"Interrupted DNS change. Inspect {pending} and run make dnsfilter-rollback.")
     require(digest(read(CONFIG)) == params["config_hash"], "DNS policy changed during review. Retry with the new policy.")
     unit = read(UNIT)
@@ -335,6 +414,8 @@ def transaction(params, apply):
         target = pending if pending.exists() else sets[0]
         _, target_id, candidate = recovery_set(target, params["unit"])
         message = f"Restore {target.name} with current config.yml. Expect a brief DNS restart."
+        if runtime:
+            message += " Restore SQLite to its saved revision, including profiles, rules and statistics."
     else:
         candidate = pinned_release(params)
         require(tuple(map(int, candidate[0][1:].split("."))) >= tuple(map(int, installed[0][1:].split("."))),
@@ -359,24 +440,24 @@ def transaction(params, apply):
                     candidate=describe(candidate), plan=plan, message=message)
 
     require(plan == params["expected"], "DNS installation changed after preview. Run the command again.")
-    check_redirects(params["networks"])
+    check_redirects(params["networks"], runtime)
     if not rollback:
         require(state["ActiveState"] == "active", "DNS is down. Check make dnsfilter-logs or use make dnsfilter-rollback.")
         if installed == candidate:
-            verify(current)
+            verify(current, runtime)
             return dict(changed=False, message=message + " Service, UDP and TCP verified.")
         target_id = build(params)
         require(inspect_image(target_id) == candidate, "Built image labels differ from the project pin. Review Dockerfile.")
         candidate_unit = unit.replace(current.encode(), target_id.encode())
-        validate(target_id, candidate[0])
+        validate(target_id, candidate[0], runtime)
     else:
-        candidate_unit, target_id = restore_image(target, params["unit"])
+        candidate_unit, target_id = restore_image(target, params["unit"], runtime)
 
     require(read(UNIT) == unit and digest(read(CONFIG)) == params["config_hash"],
             "Service or configuration changed during validation. Inspect the host and retry.")
     if rollback and not pending.exists():
         try:
-            verify(current)
+            verify(current, runtime)
         except RuntimeError:
             keep_retry_target(target, current, params["unit"])
         else:
@@ -385,25 +466,25 @@ def transaction(params, apply):
     if pending.exists():
         # An interrupted activation can leave systemd stopped or out of sync.
         # Never overwrite the original pending evidence with that partial state.
-        activate(candidate_unit, target_id, params)
+        activate(candidate_unit, target_id, params, target if rollback else None)
         discard_pending(pending)
         sync(RECOVERY)
         return dict(changed=True, message=f"Recovered {describe(candidate)}. Service, health, UDP and TCP verified.")
 
-    validate(current, installed[0])
+    validate(current, installed[0], runtime)
     if not rollback:
-        verify(current)
+        verify(current, runtime)
     snapshot(unit, current, installed, target_id, params)
     try:
-        activate(candidate_unit, target_id, params)
+        activate(candidate_unit, target_id, params, target if rollback else None)
         # A backwards clock adjustment must never rotate out the new backup.
         last = max((int(path.name.split("-")[1]) for path in verified_sets()), default=0)
         saved = RECOVERY / f"verified-{max(time.time_ns(), last + 1)}"
         pending.rename(saved)
     except Exception as failure:
         try:
-            old_unit, old_id = restore_image(pending, params["unit"])
-            activate(old_unit, old_id, params)
+            old_unit, old_id = restore_image(pending, params["unit"], runtime)
+            activate(old_unit, old_id, params, pending)
         except Exception as error:
             raise RuntimeError(f"Activation failed ({failure}). Automatic rollback failed ({error}). "
                                f"Keep {pending} and {LOCK}. See DNS recovery in docs/OPERATIONS.md.") from error
@@ -449,7 +530,7 @@ def main():
         operation=dict(required=True, choices=["check-update", "upgrade", "rollback"]),
         recipe=dict(required=True), recipe_hash=dict(required=True), unit=dict(required=True),
         config_hash=dict(required=True), networks=dict(type="list", elements="str", required=True),
-        expected=dict(default=""),
+        expected=dict(default=""), runtime=dict(type="dict", default={}),
     ), supports_check_mode=True)
     os.umask(0o077)
     try:

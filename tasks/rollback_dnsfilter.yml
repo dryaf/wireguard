@@ -20,6 +20,7 @@
     dest: "{{ item.item.path }}"
     remote_src: true
     mode: preserve
+    group: "{{ item.stat.gid | string if item.item.name.startswith('admin.') else omit }}"
   loop: "{{ dnsfilter_previous_files.results }}"
   when: item.stat.exists
 
