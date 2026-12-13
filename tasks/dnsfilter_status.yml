@@ -61,4 +61,4 @@
         - 'An empty redirect list means this output does not confirm that VPN clients use the filter.'
         - 'Cloudflare adult filtering also blocks malware. AdGuard can also block unsafe domains; disabling one flag does not override another upstream policy.'
         - 'Counters reset on restart. Cached blocks do not increment blocked_total again; NXDOMAIN is also classified as blocked by upstream dnsfilter.'
-        - 'Use make dnsfilter-monitor while testing from a connected client; look for blocked, client_ip, domain and resolver.'
+        - 'v0.9.1 omits per-client block logs. Compare counters and test UDP/TCP from a connected peer.'

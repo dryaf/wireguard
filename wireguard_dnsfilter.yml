@@ -1,6 +1,7 @@
 ---
 - name: Inspect or change the installed DNS filter
   hosts: servers
+  serial: 1
   become: true
   gather_facts: false
   vars:
@@ -10,7 +11,7 @@
     - name: Validate the requested DNS operation before changing anything
       ansible.builtin.assert:
         that:
-          - dnsfilter_action in ['status', 'update']
+          - dnsfilter_action in ['status', 'update', 'check-update', 'upgrade', 'rollback']
           - dnsfilter_action != 'update' or dnsfilter_category | default('') in ['ads', 'porn', 'malware']
           - dnsfilter_action != 'update' or dnsfilter_value | default(none) is boolean
 
@@ -27,6 +28,10 @@
           - dnsfilter_installed_config.stat.isreg | default(false)
           - not dnsfilter_installed_config.stat.islnk | default(false)
         fail_msg: 'Install DNS filtering first: DNSFILTER=yes make vpn-server-setup'
+
+    - name: Manage the DNS image independently of VPN setup
+      ansible.builtin.include_tasks: tasks/dnsfilter_release.yml
+      when: dnsfilter_action in ['check-update', 'upgrade', 'rollback']
 
     - name: Apply a validated category change with DNS recovery
       ansible.builtin.include_tasks: tasks/install_dnsfilter.yml
@@ -53,3 +58,4 @@
 
     - name: Show current service health, flags and counters
       ansible.builtin.include_tasks: tasks/dnsfilter_status.yml
+      when: dnsfilter_action in ['status', 'update']

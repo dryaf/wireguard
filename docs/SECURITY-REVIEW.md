@@ -1,6 +1,22 @@
-# Dependency security review — 2026-12-11
+# Dependency security review
 
-**The OSV release check still fails.** The controller and audit images each have
+## DNS upgrade check on 2026-12-13
+
+The [v0.9.1 release](https://github.com/dryaf/dnsfilter/releases/tag/v0.9.1)
+addresses [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051). The WireGuard
+build already used Go 1.27.5 and `x/net` v0.65.0. With those pins the v0.9.1
+and v0.9.0 executables matched byte for byte on each Linux build target
+(amd64 and arm64). The OCI revision and version changed.
+
+The v0.9.1 DNS runtime scan covered 22 package/version entries with zero active
+OSV advisory IDs. Both Python scans and pip-audit passed. **The overall OSV check
+still fails.** The controller and development images each reported 53 active
+Debian advisory IDs. The December 11 analysis below predates this scan and covers
+the earlier 52 findings. Review the current reports before release.
+
+## Baseline on 2026-12-11
+
+The controller and audit images each had
 the same 52 active Debian advisory IDs. The Python dependency scans, pip-audit and
 the optional DNS image scan passed. A package match warrants review. It does
 not establish whether the affected code runs in this deployment.

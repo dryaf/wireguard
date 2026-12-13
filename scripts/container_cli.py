@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 INVENTORY = "/run/wireguard/inventory.ini"
@@ -28,6 +29,8 @@ PLAYBOOKS = {
     "disable-auto-upgrades": "server_toggle_autoupgrades.yml",
     "dnsfilter-status": "wireguard_dnsfilter.yml",
 }
+DNSFILTER_RELEASES = {f"dnsfilter-{action}": action for action in ("check-update", "upgrade", "rollback")}
+PLAYBOOKS.update({command: "wireguard_dnsfilter.yml" for command in DNSFILTER_RELEASES})
 DNSFILTER_CHANGES = {
     f"dnsfilter-{action}-{category}": {"dnsfilter_category": category, "dnsfilter_value": action == "enable"}
     for category in ("ads", "porn", "malware") for action in ("enable", "disable")
@@ -35,7 +38,23 @@ DNSFILTER_CHANGES = {
 PLAYBOOKS.update({command: "wireguard_dnsfilter.yml" for command in DNSFILTER_CHANGES})
 
 
-def run(*args, **kwargs):
+def run(*args, report_elapsed=False, **kwargs):
+    if report_elapsed:
+        # Keep Ansible's terminal and exit status. Only the remote module knows
+        # which phase is active, so don't imply that a cutover has happened.
+        started = time.monotonic()
+        with subprocess.Popen(args, **kwargs) as process:
+            while True:
+                try:
+                    code = process.wait(timeout=30)
+                    break
+                except subprocess.TimeoutExpired:
+                    minutes, seconds = divmod(int(time.monotonic() - started), 60)
+                    print(f"DNS upgrade · {minutes}m {seconds:02d}s elapsed · waiting for Ansible. "
+                          "Keep this terminal open.", file=sys.stderr, flush=True)
+        if code:
+            raise subprocess.CalledProcessError(code, args)
+        return subprocess.CompletedProcess(args, code)
     return subprocess.run(args, check=True, **kwargs)
 
 
@@ -214,9 +233,14 @@ def main(command, extra):
             args.extend(["--extra-vars", json.dumps(settings)])
         if command in {"enable-auto-upgrades", "disable-auto-upgrades"}:
             args.extend(["--extra-vars", json.dumps({"enabled": "yes" if command == "enable-auto-upgrades" else "no"})])
+        if command in DNSFILTER_RELEASES:
+            args.extend(["--extra-vars", json.dumps({"dnsfilter_action": DNSFILTER_RELEASES[command]})])
         if command in DNSFILTER_CHANGES:
             args.extend(["--extra-vars", json.dumps({"dnsfilter_action": "update", **DNSFILTER_CHANGES[command]})])
-        run(*args, *extra)
+        if command == "dnsfilter-upgrade":
+            run(*args, *extra, report_elapsed=True)
+        else:
+            run(*args, *extra)
     elif command == "playbook":
         if not extra:
             raise ValueError("Usage: scripts/container playbook PLAYBOOK.yml [ANSIBLE_ARGS...]")

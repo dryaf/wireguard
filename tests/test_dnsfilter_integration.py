@@ -155,7 +155,10 @@ def check_policy_combinations():
                             assert answer == (0, ['0.0.0.0' if blocked else '192.0.2.10']), (config, transport, domain, answer)
                     with urllib.request.urlopen('http://127.0.0.1:18080/metrics', timeout=2) as response:
                         metrics = json.load(response)
-                    assert metrics == dict(requests_total=6, blocked_total=sum(expected.values()), errors_total=0, cache_hits=3), metrics
+                    expected_stats = dict(requests_total=6, blocked_total=sum(expected.values()), errors_total=0,
+                                          cache_hits=3, admitted_requests_total=6, resolution_failures_total=0)
+                    assert expected_stats.items() <= metrics.items(), metrics
+                    assert 'database' not in metrics and 'blocklists' not in metrics, metrics
                 finally:
                     process.terminate()
                     try:
@@ -164,13 +167,9 @@ def check_policy_combinations():
                         process.kill()
                         process.wait()
                 log.seek(0)
-                blocked_lines = [line for line in log if 'INFO blocked ' in line]
-                for domain, blocked in expected.items():
-                    matches = [line for line in blocked_lines if f'domain={domain}.example.test.' in line]
-                    assert bool(matches) == blocked, (domain, blocked, matches)
-                    for line in matches:
-                        assert 'client_ip=127.0.0.1' in line and 'resolver=' in line and 'reason=0.0.0.0' in line, line
-                print(f'PASS: UDP/TCP policy ads={ads}, porn={porn}, malware={malware}; block logs and cached counters')
+                output = log.read()
+                assert '.example.test' not in output and 'client_ip=' not in output, output
+                print(f'PASS: UDP/TCP policy ads={ads}, porn={porn}, malware={malware}; private logs and cached counters')
 
 
 def main():

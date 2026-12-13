@@ -142,15 +142,22 @@ the systemd journal, including on servers without `/var/log/auth.log`.
 ### Optional DNS filtering
 
 The optional installer supports amd64 and arm64 Debian/Ubuntu servers. It installs
-Podman and builds dnsfilter at commit `0af7f225b892b32444d9497f581ddcf237c67306`.
-The source archive is checked against its SHA-256 before extraction. The Go 1.27.5 builder
-and Distroless runtime are pinned by digest in `Dockerfile`. The build updates the pinned
-source's indirect dependencies to `x/net` v0.65.0 and `x/sys` v0.51.0 with explicit
-module checksums. It verifies the downloads, runs upstream tests offline and checks
-that the resulting module files stay unchanged. No Go toolchain runs directly on the host.
+root-managed Podman and builds [dnsfilter v0.9.1](https://github.com/dryaf/dnsfilter/releases/tag/v0.9.1)
+at commit `b8376953961eab24867aa348cc2815d1ee8c23e4`.
+The [source archive](https://codeload.github.com/dryaf/dnsfilter/tar.gz/b8376953961eab24867aa348cc2815d1ee8c23e4)
+has SHA-256 `bc953a643a37223792c1d5969409559ee72bb4dee77ce1754ed183ed4d5a30da`.
+The build checks the archive before extraction. The Go 1.27.5 builder and
+Distroless runtime are pinned by digest in `Dockerfile`. This project retains
+`x/net` v0.65.0, `x/sys` v0.51.0, `x/crypto` v0.61.0 and `x/text` v0.45.0 with
+explicit checksums. The v0.9.1 source already pins `x/sync` v0.25.0. The build
+verifies the downloads, runs upstream tests offline and checks that the resulting
+module files stay unchanged. No Go toolchain runs directly on the host.
 The server build context contains only this pinned recipe.
-The build is capped at 1 GiB of memory; allow additional RAM for the OS and disk
-space for the Go builder image and build cache.
+The build is capped at 1 GiB of memory. Allow additional RAM for the OS and disk
+space for the Go builder image and build cache. Even with storage disabled,
+the executable includes SQLite. The offline Go steps use one worker, a 512 MiB
+soft Go memory limit per process and matching compiler flags to reuse the
+dependencies built during tests. The DNS service keeps its separate 256 MiB limit.
 
 The `wireguard-dnsfilter.service` system unit supervises Podman. The DNS process runs
 inside a container as UID/GID 65532, with a read-only filesystem, all capabilities
@@ -222,19 +229,158 @@ may log from a separate scope. Historical container entries remain available aft
 a managed restart, subject to the system journal's retention policy.
 No new logging endpoint or public metrics port is exposed.
 
-Upstream block entries contain the domain, VPN client IP, query type, transport,
-resolver and reason. Cache hits do not emit block entries or increment
-`blocked_total` again. NXDOMAIN is also counted/logged as blocked by this pinned
-upstream, including genuinely nonexistent domains. Use the harmless Cloudflare test
-domains and compare answers for policy verification. Logs contain browsing metadata;
-apply the VPS's journal access controls and retention policy accordingly.
+On v0.9.1 the journal omits individual DNS decisions. Keep old logs private.
+Legacy `blocked_total` includes NXDOMAIN and excludes cache hits. Prefer
+`confirmed_blocks_total` (explicit policy evidence), `inferred_blocks_total`
+(e.g. unspecified addresses from filtering resolvers) and `resolution_failures_total`.
+Test known domains from a peer to confirm the policy actually in use.
 
-An atomic `/run/wireguard-dnsfilter-setup.lock` directory prevents overlapping DNS
-deployments until VPN setup also finishes. Successful completion or recovery removes
-it. An abruptly interrupted run or failed recovery leaves the lock in place. Before
-removing that empty directory manually, ensure no setup is still active and inspect
-the retained `.deploy-*` files and current DNS/VPN state. Setup never breaks another
-run's lock automatically.
+### DNS-only upgrades
+
+Both v0.1.0 and v0.9.0 can upgrade directly to v0.9.1. The previous WireGuard
+build of v0.9.0 already used Go 1.27.5 and `x/net` v0.65.0, covering
+[GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051). The new upstream revision
+and image labels still trigger one DNS restart. The configuration is unchanged.
+
+Use the usual SSH agent, verified host keys and inventory from your workstation.
+Only initial installation requires `DNSFILTER=yes make vpn-server-setup`.
+Full setup can rerender DNS settings and change VPN state. For an existing managed
+service run these commands individually, reviewing the comparison before upgrading.
+
+```shell
+make dnsfilter-check-update
+make dnsfilter-upgrade
+make dnsfilter-status
+```
+
+The controller runs `wireguard_dnsfilter.yml` one inventory server at a time.
+To rehearse on one server, select its inventory with `WG_INVENTORY` or run
+`./scripts/container dnsfilter-check-update --limit staging` followed by
+`./scripts/container dnsfilter-upgrade --limit staging`. The update check only reads
+local server metadata and the pinned recipe. It neither builds nor contacts a
+release discovery API. Ansible `--check` also stops at the preview.
+
+1. The installer recognizes v0.1.0 by its exact OCI revision, even without a
+   version label. It checks the managed unit, immutable image, entrypoint,
+   container receipt and service metadata. A hash of the DNS build stages detects
+   security rebuilds at the same release. A matching installation is probed
+   without rebuilding, saving a duplicate backup or restarting.
+2. The apply step takes the same lock as setup and category changes and rechecks
+   the plan and policy digest. Only the Dockerfile enters the server build
+   context. Allow room for the build cache, two recovery sets and one pending
+   archive. Until cutover the original service keeps running.
+3. Validators get a read-only bind of the original YAML, no network and the
+   service's non-root restrictions. v0.1.0 supports `-checkConfig` only. v0.9.1
+   also runs `-checkPolicy`. Upstream `-checkGateway -wg` requires port 53.
+   Instead the project verifies the wildcard listener on 1053, loopback metrics,
+   the actual wg0 network and both managed port 53 DNAT rules with read-only checks.
+   The unit retains its existing IPv4/IPv6 DNS port guard. No package install,
+   peer, key, routing, unrelated firewall, SSH or system resolver change is part
+   of this operation.
+4. Before replacing the unit the module verifies the old service and saves its
+   exact unit, configuration and OCI archive with checksums. It validates the
+   archive's manifest, configuration ID and layer digests. The replacement unit
+   differs only in the image ID. No systemd enablement change is required.
+5. The host checks the managed container name, ID, image, label, socket owner,
+   loopback HTTP health, UDP/TCP root NS responses and stable active service.
+   A failed activation triggers restoration and the same checks. A successful
+   switch publishes the recovery set and retains the two newest verified sets.
+   The running config file is never rewritten.
+
+Check `make dnsfilter-status` for health and both redirects. On a connected peer
+use the gateway from the peer's VPN DNS setting. These commands test the example
+network. Substitute your own gateway address.
+
+```shell
+gateway=10.99.0.1
+dig @"$gateway" example.org A
+dig +tcp @"$gateway" example.org A
+dig @"$gateway" malware.testcategory.com A
+dig +tcp @"$gateway" malware.testcategory.com A
+```
+
+Expect working answers over both transports and filtering consistent with your
+selected flags. Local probes cannot establish that a real peer uses the tunnel.
+
+### DNS recovery
+
+**If the compiler was killed during the build**, the workflow has not yet
+switched services. No rollback is needed. Check `make dnsfilter-status` from
+your workstation. On the server, check for memory pressure around the failure.
+
+```shell
+free -h
+sudo journalctl -k --since "1 hour ago" --no-pager | grep -Ei 'oom|out of memory|killed process'
+```
+
+An empty result does not rule out a memory limit. Retry `make dnsfilter-upgrade`
+with the current build recipe when adequate memory is available. If this keeps
+happening, review the server's available RAM and other workloads before retrying.
+The elapsed time printed by the controller covers the whole Ansible run.
+
+To reverse a successful switch, run `make dnsfilter-rollback`, then
+`make dnsfilter-status` and the peer checks above. The newest verified previous
+image and matching service unit are used. A missing image can be reloaded from
+the local archive without downloading anything. The current policy must validate
+with that image. This preserves even changes made since the upgrade. A healthy
+displaced release is itself saved, so another rollback can reverse the switch.
+Check the preview with `./scripts/container dnsfilter-rollback --check` if unsure.
+
+If the command reports a lock or incomplete recovery, stop other changes.
+Use the VPS console or an existing administrative SSH session. Keep the following
+output and backups private.
+
+```shell
+sudo systemctl status wireguard-dnsfilter --no-pager
+sudo journalctl -u wireguard-dnsfilter -n 50 --no-pager
+sudo ls -la /run/wireguard-dnsfilter-setup.lock /etc/wireguard-dnsfilter
+sudo ls -la /etc/wireguard-dnsfilter/recovery
+```
+
+Check whether another operator, automation or remote build is still active.
+Do not interrupt it or remove its lock. Preserve the entire recovery directory,
+especially `pending`, and any `.deploy-*` directories. The latter belong to full
+setup or policy changes and may require separate file and VPN recovery. The lock
+lives in /run and can disappear on reboot. A persistent `pending` set blocks new
+upgrades, setup and policy changes even then.
+
+Only after confirming the operation has ended and securing the retained files,
+remove a stale **empty** lock on the server with
+`sudo rmdir /run/wireguard-dnsfilter-setup.lock` if present. For an interrupted
+image change with `pending`, run `make dnsfilter-rollback` from the workstation.
+It prioritizes that set and verifies it before restart. Without `pending`, inspect
+the installed version and health before retrying. If checksums, unit ownership or
+recovery checks fail, keep the evidence and resolve the reported problem before
+retrying. Never substitute a mutable image tag or delete the recovery tree.
+
+### Optional v0.9.1 features and future updates
+
+This integration uses upstream filtering and in-memory counters. The release
+workflow rejects optional configuration sections, including explicitly disabled
+ones. Keep the existing DNS-only YAML. The container has no writable state mount.
+
+- [SQLite and recovery](https://github.com/dryaf/dnsfilter/blob/v0.9.1/docs/operations.md)
+  use schema 6. Future storage support needs a dedicated writable directory for
+  UID 65532, space checks and an independent verified backup including committed
+  WAL data after stopping the writer **before** installing any candidate that
+  could start. Rehearse migrations privately and restore matching state on
+  rollback. The upstream standalone installer has a snapshot timing limitation.
+- [Public lists and scheduled updates](https://github.com/dryaf/dnsfilter/blob/v0.9.1/docs/local-filtering.md),
+  [network profiles](https://github.com/dryaf/dnsfilter/blob/v0.9.1/docs/profiles.md)
+  and [persistent statistics](https://github.com/dryaf/dnsfilter/blob/v0.9.1/docs/statistics.md)
+  require storage. Plan list bootstrap, retention and access controls before
+  collecting sensitive blocked hostnames.
+- The [private dashboard and HTTPS administration](https://github.com/dryaf/dnsfilter/blob/v0.9.1/docs/dashboard.md)
+  require separate VPN-only access design, peer isolation, TLS and credentials
+  for administration. Independently verify web firewall restrictions even when
+  upstream setup reports no changes. No web ports are added here. Treat doctor
+  output as untrusted until the process owning the metrics socket is verified.
+
+For a later release, review the release notes and compatibility first. Update the
+Dockerfile archive URL, SHA-256, OCI revision and version together. Resolve and
+pin any new Go sums without relaxing the offline test or module checks. Run the
+local and security checks below and rehearse upgrade and recovery with a staging
+peer before updating production.
 
 ### Firewall Setup
 Secure the server by blocking external access to sensitive ports (like DNS:53 and Web:8080) while allowing VPN clients and SSH.

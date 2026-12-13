@@ -356,6 +356,9 @@ Run these **on your computer, in the project directory**:
 | VPN status | `make vpn-server-status` |
 | Check forwarding, routing, firewall/NAT and DNS after reboot/upgrade | `make vpn-check` |
 | Follow logs; exit with Ctrl+C | `make vpn-monitor` |
+| Compare installed DNS with the project pin | `make dnsfilter-check-update` |
+| Upgrade only the DNS filter | `make dnsfilter-upgrade` |
+| Restore the previous DNS image and unit | `make dnsfilter-rollback` |
 | DNS filter health, settings and counters | `make dnsfilter-status` |
 | Latest 100 DNS filter log entries | `make dnsfilter-logs` |
 | Follow DNS filter logs; exit with Ctrl+C | `make dnsfilter-monitor` |
@@ -373,6 +376,41 @@ check fails. `vpn-debug` runs the same checks. See
 Existing servers need one setup run with the updated project to install automatic
 WAN detection: `DNSFILTER=yes make vpn-server-setup` if using the DNS filter.
 This also runs package updates. An interface settings change can briefly restart the VPN. Audit and migrate legacy peers first.
+
+### Upgrade DNS only
+
+For a server already running this project's DNS filter, use the same local checkout,
+inventory and SSH agent you use for other commands. This checkout pins
+[dnsfilter v0.9.1](https://github.com/dryaf/dnsfilter/releases/tag/v0.9.1).
+Run the read-only comparison first. It checks the reviewed project version locally
+against each server, without looking up a moving release tag.
+
+```bash
+make dnsfilter-check-update
+```
+
+When the proposed release looks right, run the following. The upgrade proceeds
+without another prompt, one server at a time.
+
+```bash
+make dnsfilter-upgrade
+make dnsfilter-status
+```
+
+The first server build can take several minutes. The controller prints elapsed
+time every 30 seconds while waiting for Ansible. Keep the terminal open.
+The installed DNS service keeps running during the build. A change briefly restarts DNS and resets
+in-memory counters. Repeating the upgrade skips the build and restart. Your
+configuration, filtering choices, peers, keys, routing and system DNS stay in place.
+Storage, public lists, profiles, persistent statistics and web interfaces stay off.
+Check `healthy`, both VPN redirects and the UDP/TCP queries from a connected peer
+in step 6, using your actual VPN gateway and expected filtering policy.
+
+A failed switch automatically attempts to restore and verify the previous service.
+To undo a **successful** change, run `make dnsfilter-rollback` and then
+`make dnsfilter-status`. Rollback keeps your current filtering choices. If a
+deployment was interrupted or recovery failed, keep the lock and backups and
+follow [DNS recovery](docs/OPERATIONS.md#dns-recovery).
 
 ### Change DNS filtering
 
@@ -397,30 +435,16 @@ blocks ads, trackers and phishing. Disabling the malware flag does not override
 protection provided by another enabled resolver. All three flags must be off to
 select only the unfiltered resolver.
 
-### See whether a client was filtered
+### Check filtering from a client
 
-On your computer, leave this running:
+Run `make dnsfilter-status` before and after the connected peer tests in step 6.
+On v0.9.1, `admitted_requests_total` counts accepted questions and
+`inferred_blocks_total` includes filtering replies such as `0.0.0.0`.
+An NXDOMAIN response alone does not establish a block. Counters cover all clients.
 
-```bash
-make dnsfilter-monitor
-```
-
-With the VPN connected on your phone, open Cloudflare's harmless test address
-`https://malware.testcategory.com/`. With malware filtering enabled, the page should
-not load and a fresh DNS lookup should produce a log entry containing `INFO blocked`,
-`domain=malware.testcategory.com.`, `client_ip=10.99.0.x` and `reason=0.0.0.0`.
-Use `make vpn-client-list` to match that VPN address to a device. For exact UDP/TCP
-checks, use the `dig` commands in step 6.
-
-`make dnsfilter-logs` shows recent history without following it. These log commands
-read the first server in your inventory; status and category changes cover all servers.
-Logs contain queried domains and client IPs, so keep them private.
-
-Cached answers can be blocked without a new block log or a new `blocked_total` count.
-`requests_total` and `cache_hits` help confirm activity; all counters reset when DNS
-restarts. The upstream service also labels NXDOMAIN responses as `blocked`, so a
-nonexistent domain alone does not prove a policy block. Browser/device encrypted DNS
-can bypass this filter; use the client settings described in step 6.
+`make dnsfilter-monitor` follows service events. `make dnsfilter-logs` shows recent
+history. Both read the first inventory server. v0.9.1 omits the old per-client
+block messages. Older journal entries can still contain domains and client IPs.
 
 ### Dependency maintenance
 
@@ -434,8 +458,8 @@ Edit direct dependency versions in `requirements.in` / `requirements-dev.in`, th
 run `make deps-lock`. `make osv-scan` checks both recursive discovery and explicit locks.
 
 Automatic VPS updates do **not** refresh pinned controller images, Python locks or
-the dnsfilter image. Update the reviewed project pins and rerun setup with
-`DNSFILTER=yes` to deploy a new DNS image. Maintenance, dependency updates,
+the dnsfilter image. After updating the reviewed project pins, use
+`make dnsfilter-check-update` and `make dnsfilter-upgrade` for DNS. Maintenance, dependency updates,
 recovery and tests are explained in [Technical operations](docs/OPERATIONS.md).
 
 After an interrupted DNS setup, errors may refer to recovery files or

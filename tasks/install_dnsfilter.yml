@@ -51,6 +51,17 @@
         that: dnsfilter_lock_acquired
         fail_msg: 'DNS setup is active or was interrupted. Inspect /run/wireguard-dnsfilter-setup.lock and retained /etc/wireguard-dnsfilter/.deploy-* files before retrying; existing DNS was left unchanged.'
 
+    - name: Check for an interrupted image change even after reboot
+      ansible.builtin.stat:
+        path: /etc/wireguard-dnsfilter/recovery/pending
+        follow: false
+      register: dnsfilter_pending
+
+    - name: Protect pending DNS recovery
+      ansible.builtin.assert:
+        that: not dnsfilter_pending.stat.exists
+        fail_msg: 'An incomplete DNS image change needs recovery. Inspect the retained files and run make dnsfilter-rollback.'
+
     - name: Inspect previous DNS filter files without following links
       ansible.builtin.stat:
         path: "{{ item.path }}"
@@ -148,6 +159,7 @@
           - podman
           - build
           - --target=dnsfilter-runtime
+          - "--label=io.dryaf.wireguard.recipe={{ lookup('file', 'Dockerfile') | dnsfilter_recipe_hash }}"
           - --memory=1g
           - "--iidfile={{ dnsfilter_stage.path }}/image-id"
           - "--file={{ dnsfilter_stage.path }}/build/Containerfile"
@@ -194,6 +206,11 @@
         content: "{{ dnsfilter_previous_config.content | b64decode if dnsfilter_candidate_policy == dnsfilter_saved_policy else dnsfilter_candidate_policy | to_nice_yaml }}"
         dest: "{{ dnsfilter_stage.path }}/config.yml"
         mode: '0444'
+      when: dnsfilter_update_only | default(false)
+
+    - name: Reject unsupported persistent or web policy before starting a container
+      ansible.builtin.assert:
+        that: dnsfilter_candidate_policy | dnsfilter_stateless
       when: dnsfilter_update_only | default(false)
 
     - name: Validate the policy in an isolated non-root container

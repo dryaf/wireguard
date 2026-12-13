@@ -1,5 +1,7 @@
 """Policy changes preserve unrelated DNS settings and validate flag types."""
 
+import hashlib
+
 ADS_RESOLVER = {
     "name": "adguard",
     "addr": "94.140.14.14:443",
@@ -31,6 +33,29 @@ def update_policy(config, category, enabled):
     return candidate
 
 
+def stateless(config):
+    validate_policy(config)
+    if set(config).intersection({"database", "statistics", "blocklists", "profiles", "dashboard"}):
+        raise ValueError("This DNS workflow only supports upstream filtering. Review optional features and back up any SQLite state separately.")
+    if config.get("listen_addr") != "0.0.0.0:1053" or config.get("metrics_addr") != "127.0.0.1:18080":
+        raise ValueError("Expected DNS on 0.0.0.0:1053 and metrics on 127.0.0.1:18080")
+    if not isinstance(config.get("allowed_clients"), list) or not config["allowed_clients"]:
+        raise ValueError("Set allowed_clients to the actual WireGuard network")
+    return True
+
+
+def recipe_hash(dockerfile):
+    # Include security rebuilds at the same upstream revision, exclude controller-only edits.
+    start = dockerfile.index("FROM docker.io/library/golang:")
+    end = dockerfile.index("FROM ", dockerfile.index(" AS dnsfilter-runtime", start))
+    return hashlib.sha256(dockerfile[start:end].encode()).hexdigest()
+
+
 class FilterModule:
     def filters(self):
-        return {"dnsfilter_validate_policy": validate_policy, "dnsfilter_update_policy": update_policy}
+        return {
+            "dnsfilter_validate_policy": validate_policy,
+            "dnsfilter_update_policy": update_policy,
+            "dnsfilter_stateless": stateless,
+            "dnsfilter_recipe_hash": recipe_hash,
+        }

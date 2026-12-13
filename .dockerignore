@@ -18,6 +18,9 @@ scripts/**
 !scripts/container
 !scripts/osv_scan.sh
 !scripts/*.py
+!library/
+library/**
+!library/dnsfilter_release.py
 !files/
 files/**
 !files/*.py

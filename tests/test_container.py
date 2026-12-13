@@ -247,7 +247,7 @@ class ContainerLauncherTests(unittest.TestCase):
             agent_path = str(self.root / 'agent')
             agent.bind(agent_path)
             self.environment.update(SSH_AUTH_SOCK=agent_path, CLIENT_NAME='unrelated', DNSFILTER='no')
-            commands = ('vpn-check', 'vpn-debug', 'dnsfilter-status', 'dnsfilter-logs', 'dnsfilter-monitor', *container_cli.DNSFILTER_CHANGES)
+            commands = ('vpn-check', 'vpn-debug', 'dnsfilter-status', 'dnsfilter-logs', 'dnsfilter-monitor', *container_cli.DNSFILTER_RELEASES, *container_cli.DNSFILTER_CHANGES)
             for command in commands:
                 with self.subTest(command=command):
                     args = json.loads(self.invoke(command).stdout)

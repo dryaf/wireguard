@@ -8,30 +8,38 @@ FROM ghcr.io/google/osv-scanner:v2.7.0@sha256:4f3b7e2c64b9d38a5febc5a7e4a3dfef1d
 FROM docker.io/library/golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS dnsfilter-build
 ENV GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org CGO_ENABLED=0 GOFLAGS=-mod=readonly GOMAXPROCS=2
 WORKDIR /src
-RUN wget --https-only --timeout=60 --tries=3 -q -O /tmp/source.tar.gz https://codeload.github.com/dryaf/dnsfilter/tar.gz/0af7f225b892b32444d9497f581ddcf237c67306 \
-    && printf '%s  /tmp/source.tar.gz\n' d3964bac5adaf5536f3edbb972abdeccc80cdceb0f40db8b228744147efc8fd0 | sha256sum --check \
+RUN wget --https-only --timeout=60 --tries=3 -q -O /tmp/source.tar.gz https://codeload.github.com/dryaf/dnsfilter/tar.gz/b8376953961eab24867aa348cc2815d1ee8c23e4 \
+    && printf '%s  /tmp/source.tar.gz\n' bc953a643a37223792c1d5969409559ee72bb4dee77ce1754ed183ed4d5a30da | sha256sum --check \
     && tar -xzf /tmp/source.tar.gz --strip-components=1 -C /src \
     && rm /tmp/source.tar.gz
-# The pinned upstream revision predates the x/net fixes. Pin both the updated
-# module and its x/sys requirement here for Dockerfile-only remote builds.
+# Retain the x/net security update and pin the full resulting module selection.
 RUN go mod edit -require=golang.org/x/net@v0.65.0 -require=golang.org/x/sys@v0.51.0 \
+      -require=golang.org/x/crypto@v0.61.0 -require=golang.org/x/text@v0.45.0 \
     && printf '%s\n' \
+      'golang.org/x/crypto v0.61.0 h1:+NM0C+V6ik1W6g+IfnOCluS/oMe9xRcsUPWL5QRmLqU=' \
+      'golang.org/x/crypto v0.61.0/go.mod h1:TGXmdml0XUWQoOrnHpTCpkjJrNiVRC+uPNmK7V7E5Zs=' \
       'golang.org/x/net v0.65.0 h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=' \
       'golang.org/x/net v0.65.0/go.mod h1:ZX1VKpGHFtZWlJzoohc4zR6CQMLvEsAdDFWxAOLWRwQ=' \
       'golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=' \
-      'golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=' >> go.sum \
+      'golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=' \
+      'golang.org/x/text v0.45.0 h1:cld7bVBlRl50y3P0xk8sJHwwJGrV9w1Nl2dBJV9SHvs=' \
+      'golang.org/x/text v0.45.0/go.mod h1:HyjXI45nxFL2/k49Jgo8aVuS9htpab6JRFtRaNntmaU=' >> go.sum \
     && LC_ALL=C sort -o go.sum go.sum \
     && sha256sum go.mod go.sum > /tmp/modules.sha256 \
     && go mod download \
     && go mod verify \
     && sha256sum --check /tmp/modules.sha256
-RUN --network=none go test -p 2 ./... \
-    && go build -p 2 -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /out/dns-filter ./service \
+# The generated SQLite package is large even when storage is disabled. Leave
+# space inside Podman's 1 GiB limit and reuse compiled dependencies in both steps.
+ENV GOMAXPROCS=1 GOMEMLIMIT=512MiB
+RUN --network=none go test -p 1 -trimpath -buildvcs=false ./... \
+    && go build -p 1 -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /out/dns-filter ./service \
     && sha256sum --check /tmp/modules.sha256
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:18f4cc26c9ffa7f20a359298be7deadac5c607c8e03a02b8119f1a5fc2f82c99 AS dnsfilter-runtime
 LABEL org.opencontainers.image.source="https://github.com/dryaf/dnsfilter" \
-    org.opencontainers.image.revision="0af7f225b892b32444d9497f581ddcf237c67306"
+    org.opencontainers.image.version="v0.9.1" \
+    org.opencontainers.image.revision="b8376953961eab24867aa348cc2815d1ee8c23e4"
 COPY --from=dnsfilter-build --chmod=0555 /out/dns-filter /dns-filter
 USER 65532:65532
 STOPSIGNAL SIGTERM

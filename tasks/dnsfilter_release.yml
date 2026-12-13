@@ -1,0 +1,58 @@
+---
+# Parse YAML on the controller. Only the digest and networks go back to the
+# host. The module checks the digest under the same lock as setup and toggles.
+- name: Read the exact installed DNS policy
+  ansible.builtin.slurp:
+    src: /etc/wireguard-dnsfilter/config.yml
+  register: dnsfilter_raw
+  no_log: true
+
+- name: Decode the DNS settings without exposing policy in output
+  block:
+    - name: Parse the installed policy privately
+      ansible.builtin.set_fact:
+        dnsfilter_policy: "{{ dnsfilter_raw.content | b64decode | from_yaml }}"
+      no_log: true
+  rescue:
+    - name: Explain an unreadable DNS policy
+      ansible.builtin.fail:
+        msg: 'Invalid YAML in /etc/wireguard-dnsfilter/config.yml. Check indentation, duplicate keys and values. DNS was left unchanged.'
+
+- name: Check that the existing policy is compatible with DNS-only operation
+  ansible.builtin.assert:
+    that: dnsfilter_policy | dnsfilter_stateless
+
+- name: Compare the managed unit and local Podman image to the selected release
+  dnsfilter_release: &release
+    operation: "{{ dnsfilter_action }}"
+    recipe: "{{ lookup('file', 'Dockerfile') }}"
+    recipe_hash: "{{ lookup('file', 'Dockerfile') | dnsfilter_recipe_hash }}"
+    unit: "{{ lookup('template', 'wireguard-dnsfilter.service.j2') }}"
+    config_hash: "{{ dnsfilter_raw.content | b64decode | hash('sha256') }}"
+    networks: "{{ dnsfilter_policy.allowed_clients }}"
+  vars:
+    dnsfilter_image_id: IMAGE_ID
+  register: dnsfilter_preview
+
+- name: Show the DNS plan before activation
+  ansible.builtin.debug:
+    msg:
+      installed: "{{ dnsfilter_preview.installed }}"
+      candidate: "{{ dnsfilter_preview.candidate }}"
+      action: "{{ dnsfilter_preview.message }}"
+      policy: "Keep config.yml exactly. Ads={{ dnsfilter_policy.filter_ads | default(false) }}, adult={{ dnsfilter_policy.filter_porn | default(false) }}, malware={{ dnsfilter_policy.filter_malware | default(false) }}"
+      network: "wg0 UDP/TCP 53 to 1053, metrics on loopback only"
+
+- name: Validate, activate and verify DNS under the deployment lock
+  dnsfilter_release:
+    <<: *release
+    expected: "{{ dnsfilter_preview.plan }}"
+  vars:
+    dnsfilter_image_id: IMAGE_ID
+  register: dnsfilter_result
+  when: dnsfilter_action != 'check-update' and not ansible_check_mode
+
+- name: Report DNS verification and recovery
+  ansible.builtin.debug:
+    msg: "{{ dnsfilter_result.message }}"
+  when: dnsfilter_result is not skipped
