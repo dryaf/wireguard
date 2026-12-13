@@ -1,4 +1,4 @@
-# Set up a hardened WireGuard VPS
+# Server — Set up a hardened WireGuard VPS
 
 Follow these steps to install **WireGuard, a private DNS filter, a firewall,
 SSH hardening, Fail2Ban and automatic security updates** on a fresh VPS.
@@ -50,14 +50,28 @@ Rosenpass 0.2.3 combines static Classic McEliece with ephemeral Kyber-512, the p
 ```bash
 sudo apt-get update
 sudo apt-get install -y git make openssh-client podman uidmap fuse-overlayfs slirp4netns
-git clone https://github.com/dryaf/wireguard.git
-cd wireguard
+git clone https://github.com/dryaf/server.git
+cd server
 podman info
 ```
 
 `podman info` must work without `sudo`. If it fails, fix your distribution's rootless
 Podman setup first. Never run the project with `sudo make ...`.
-If you already have the project, just open a terminal in its directory.
+
+**Upgrading an existing checkout**
+
+The repository is now `dryaf/server`. Keep your existing checkout so your local
+inventory, SSH host keys, client exports and backups stay together. For a clone
+that uses HTTPS, run these commands from its directory.
+
+```bash
+git remote set-url origin https://github.com/dryaf/server.git
+git pull --ff-only
+```
+
+For SSH, use `git@github.com:dryaf/server.git` as the remote URL. Renaming the
+local folder is optional. The WireGuard service names, configuration paths and
+Make commands are unchanged.
 
 Create a dedicated SSH key. Set a passphrase and do not overwrite an existing key:
 
