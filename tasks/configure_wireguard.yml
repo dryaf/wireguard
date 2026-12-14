@@ -32,32 +32,14 @@
     - { key: 'net.ipv4.ip_forward', value: 1 }
     - { key: 'net.ipv6.conf.all.forwarding', value: 1 }
 
-- name: Enable unattended upgrades
-  template:
-    src: templates/unattended-upgrades.j2
-    dest: /etc/apt/apt.conf.d/50unattended-upgrades
-    force: "{{ not wireguard_previously_configured or wireguard_restore_updates is defined }}"
-    mode: '0644'
-  notify:
-    - Restart unattended-upgrades
-
-- name: Configure periodic updates
+- name: Apply the initial or restored update policy
+  ansible.builtin.import_role:
+    name: host_updates
   vars:
-    periodic: "{{ '1' if wireguard_restore_updates | default(true) else '0' }}"
-  copy:
-    dest: /etc/apt/apt.conf.d/20auto-upgrades
-    force: "{{ not wireguard_previously_configured or wireguard_restore_updates is defined }}"
-    content: |
-      APT::Periodic::Update-Package-Lists "{{ periodic }}";
-      APT::Periodic::Download-Upgradeable-Packages "{{ periodic }}";
-      APT::Periodic::Unattended-Upgrade "{{ periodic }}";
-      APT::Periodic::AutocleanInterval "7";
-
-- name: Restore disabled unattended upgrades
-  ansible.builtin.systemd_service:
-    name: unattended-upgrades
-    state: stopped
-  when: not wireguard_restore_updates | default(true)
+    updates_replace: "{{ not wireguard_previously_configured or wireguard_restore_updates is defined }}"
+    updates_enabled: "{{ wireguard_restore_updates | default(true) }}"
+    updates_service: "{{ not wireguard_restore_updates | default(true) }}"
+    updates_origins: true
 
 - name: Create private staging directory for this setup run
   tempfile:

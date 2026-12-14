@@ -1,0 +1,12 @@
+---
+- name: Inspect one runtime machine without repairing it
+  hosts: servers
+  gather_facts: false
+  become: true
+  vars:
+    host_check_only: true
+  tasks:
+    - ansible.builtin.import_role:
+        name: host_preflight
+    - ansible.builtin.import_role:
+        name: host_verify

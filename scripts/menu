@@ -15,10 +15,10 @@ if [[ ${1:-} == help ]]; then
     ' "$@"
 fi
 cancel_status=0
-if [[ ${1:-} == setup ]]; then cancel_status=1; fi
+if [[ ${1:-} == setup || ${1:-} == host-setup ]]; then cancel_status=1; fi
 if [[ ! -t 0 || ! -t 1 ]]; then
-    if [[ ${1:-} == setup ]]; then
-        printf 'Run make setup in a terminal. For scripted installs, use the individual Make targets.\n' >&2
+    if [[ $cancel_status == 1 ]]; then
+        printf 'Run make %s in a terminal. For scripted installs, use the individual Make targets.\n' "$1" >&2
         exit 1
     fi
     exec make --no-print-directory help
@@ -82,7 +82,14 @@ render() {
             page scans 'Security scans'
             ;;
         setup)
-            item wizard setup 'Guided installation'
+            item wizard setup 'Guided installation — VPN gateway'
+            item wizard host-setup 'Prepare an application host or Raspberry Pi'
+            section 'RUNTIME PREPARATION'
+            action host-plan 'Review changes'
+            action host-apply 'Prepare and verify the host'
+            action host-check 'Check deployment readiness'
+            action deploy-export 'Export the selected deployment endpoint'
+
             section 'INDIVIDUAL STEPS'
             local_action init 'Create the inventory'
             local_action server-list 'List servers and SSH addresses'
@@ -188,6 +195,9 @@ render() {
             local_action recovery-test 'Rehearse recovery locally'
             local_action firewall-test 'Test firewall recovery'
             local_action integration-test 'Run native integration tests'
+            local_action host-test 'Test runtime preparation and inventory export'
+            local_action host-native-test 'Rehearse account creation and SSH in a rootless systemd fixture'
+            local_action deploy-contract-test 'Validate with the local Deploy CLI (set DEPLOY_BIN)'
             local_action cli-test 'Test menu and scripted commands offline'
             ;;
         dependencies)
@@ -228,7 +238,7 @@ read_choice() {
 # a new selection after a complete response, so cancellation keeps the old one.
 select_server() {
     local selection status alias endpoint
-    if [[ $# == 0 && -n ${WG_MENU_ENDPOINT:-} ]]; then return 0; fi
+    if [[ $# == 0 && -n ${WG_MENU_ENDPOINT:-} && -z ${WG_WIZARD:-} ]]; then return 0; fi
     ui_line "$ui_info" $'\n  Reading inventory...'
     selection=$(./scripts/container menu-select "$@")
     status=$?
@@ -310,6 +320,10 @@ run_action() {
 }
 
 source ./scripts/install_wizard || exit 1
+if [[ ${1:-} == host-setup ]]; then
+    host_wizard
+    exit $?
+fi
 if [[ ${1:-} == setup ]]; then
     install_wizard
     exit $?
@@ -324,7 +338,7 @@ while true; do
         server) select_server --switch ;;
         *)
             if [[ ${kinds[choice]} == wizard ]]; then
-                install_wizard
+                if [[ ${targets[choice]} == host-setup ]]; then host_wizard; else install_wizard; fi
                 pause_menu
             elif [[ ${kinds[choice]} == page ]]; then
                 route="$route/${targets[choice]}"

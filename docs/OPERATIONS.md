@@ -3,6 +3,35 @@
 For the step-by-step installation on a fresh Debian 13 VPS, use the
 [quick start](../README.md). This document retains the operational details.
 
+## Application and Raspberry Pi hosts
+
+Follow [runtime preparation and Deploy handoff](HOSTS.md) for the supported
+inputs, console trust, approval, storage checks and inventory examples. Use
+`make host-setup` for these machines. Keep `make setup` for VPN gateways.
+Choose a single policy owner for automatic updates, including when Deploy
+also offers `system-updates`.
+
+If an apply stops, keep console access open, check the last failed task and
+repeat `WG_SERVER=ALIAS make host-plan` with the original public key. If a
+deployment login failed, check SSH allowlists, PAM, lingering, user services
+and ID ranges. Repeat `host-apply` to finish incomplete preparation or
+`host-check` to verify only. A surviving apply lease expires within one hour.
+Never delete another operator’s lease, remove a deployed home or reset a live
+Podman store to make a preflight pass.
+
+| Observation | Recovery |
+| --- | --- |
+| The plan proposes resuming the daily schedule | A first installation left `/var/lib/server-host-updates.pending`. Check `apt-config dump`, `20auto-upgrades` and `50unattended-upgrades`. Retry apply with the reviewed policy. The marker clears after origins, services and timers pass verification. |
+| A timer or service conflicts with the schedule | Inspect `systemctl status apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service` and local overrides. Resolve failures and confirm the intended policy. If updates were deliberately disabled, keep that decision explicit in APT configuration. |
+| Security origins cannot be verified | Compare effective `Origins-Pattern` and `Allowed-Origins` entries in `apt-config dump` with `50unattended-upgrades` and later overrides. Review local mirrors or custom rules if the installed updater cannot match the Debian security example. Resolve pending managed policy changes before retrying. |
+| Package versions changed | Check the listed versions with `apt-cache policy` and review repository changes or concurrent updates. Repeat the plan and approve the new transaction only after review. |
+| APT reports an interrupted package operation | Inspect `dpkg --audit` and repair the package manager under administrator supervision before repeating the plan. Server never forces a distribution upgrade. |
+| Account creation stopped with a `creating` receipt | Retry with the original key. Server checks the creation token against the account comment if the user already exists. |
+| Key authorization stopped with an `authorizing` or older `pending` receipt | Check the account and original fingerprint. A missing key may have been revoked. Stop if authorization was withdrawn or is uncertain. Only if access is still approved, manually authorize the original key if missing and repeat the plan and apply with that key. Keep `/var/lib/server-host.USER.enrollment` intact. |
+| An enrolled key is missing after a `complete` receipt | Check for deliberate revocation. Select an already authorized replacement key or authorize a reviewed replacement manually. Keep the receipt intact. It records the account UID. |
+| Another operator is modifying authorized keys | Wait for the edit to finish, check restrictions and rerun the plan. The file lock coordinates cooperating writers. An independent editor can still replace the file. |
+| The Podman store is unverified | Compare the SSH login's XDG variables and per-user storage configuration with the intended local store. Review any existing containers before authorizing initialization. |
+
 ## Prerequisites
 
 The local machine needs Bash, Make and Docker or Podman. Rootless Podman is preferred
@@ -247,7 +276,9 @@ settings cannot be parsed, inspect `/etc/wireguard/wg0.conf` and
 VPN setup keeps the existing APT schedule and unattended-upgrades policy
 on a configured gateway. Use `make enable-auto-upgrades` or
 `make disable-auto-upgrades` to change the schedule. A restore applies
-the backup’s saved update setting.
+the backup’s saved update setting. The shared `host_updates` role keeps
+the toggle limited to the APT schedule and service. Toggling never upgrades
+packages. Choose a single writer for this policy on each machine.
 
 ### VPN Server Setup
 To set up the WireGuard server, run the following command:

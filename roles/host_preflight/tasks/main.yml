@@ -1,0 +1,83 @@
+---
+- name: Require exactly one reviewed runtime host even in check mode
+  ansible.builtin.assert:
+    that:
+      - ansible_play_hosts_all | length == 1
+      - reviewed_host is defined
+      - inventory_hostname == reviewed_host.alias
+      - server_profile in ['app', 'pi']
+      - ansible_connection | default('ssh') in ['smart', 'ssh']
+      - inventory_hostname | host_review(hostvars[inventory_hostname]) == reviewed_host
+    fail_msg: Use host-plan again. Select one direct app or Pi SSH endpoint with unchanged inputs.
+    quiet: true
+
+- name: Verify the actual SSH administrator
+  ansible.builtin.command: id -un
+  become: false
+  register: login_identity
+  changed_when: false
+  check_mode: false
+  failed_when: login_identity.stdout != reviewed_host.admin
+
+- name: Gather platform facts under the administrator
+  ansible.builtin.setup:
+    gather_subset: [min]
+
+- ansible.builtin.import_role:
+    name: host_access
+    tasks_from: validate
+  vars:
+    access_distributions: [Debian]
+    access_port: "{{ reviewed_host.port }}"
+
+- name: Check existing SSH policy without changing it
+  ansible.builtin.command: /usr/sbin/sshd -t
+  changed_when: false
+  check_mode: false
+
+- name: Render the expected Debian origins from the shared update policy
+  ansible.builtin.set_fact:
+    host_expected_origins: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/roles/host_updates/templates/unattended-upgrades.j2') }}"
+  vars:
+    updates_owner: Server
+
+- name: Inspect platform, gateway conflicts, space, packages and APT schedule
+  host_inspect:
+    spec: "{{ reviewed_host }}"
+    expected_origins: "{{ host_expected_origins }}"
+    check_only: "{{ host_check_only | default(false) }}"
+  register: inspected
+
+- name: Inspect deployment home, account, mappings and proposed authorization
+  host_account:
+    spec: "{{ reviewed_host }}"
+    public_key: "{{ lookup('file', '/run/wireguard/deploy.pub').split()[:2] | join(' ') }}"
+  register: account_before
+
+- name: Read current user persistence
+  ansible.builtin.stat:
+    path: "/var/lib/systemd/linger/{{ reviewed_host.user }}"
+  register: persistence
+
+- name: Report current host and proposed runtime changes
+  ansible.builtin.debug:
+    msg:
+      - "Packages missing {{ inspected.missing }}. Free bytes on /var {{ inspected.free_bytes }}."
+      - "Required and proposed package versions {{ inspected.versions }}."
+      - "APT actions {{ inspected.transaction | default([]) }}."
+      - "Update units (load/enablement/activity) {{ inspected.units }}. Origins — {{ inspected.origins }}."
+      - "APT {{ 'enable daily schedule' if inspected.policy == 'fresh' else 'resume daily schedule' if inspected.policy == 'resume' else 'preserve ' ~ inspected.policy }}."
+      - "{{ reviewed_host.user }} (UID {{ account_before.uid | default('new', true) }}) — {{ account_before.status }}."
+      - "Enrollment receipt — {{ 'record account UID' if not account_before.enrollment | default(false) else 'present' }}."
+      - "Lingering — {{ 'already enabled' if persistence.stat.exists else 'enable for ' ~ reviewed_host.user }}."
+      - "Unverified until deployment login — {{ reviewed_host.capabilities | join(', ') }}. No SSH or firewall changes."
+
+- name: Review application requirements
+  ansible.builtin.include_role:
+    name: app_host
+  when: reviewed_host.profile == 'app'
+
+- name: Review Raspberry Pi requirements
+  ansible.builtin.include_role:
+    name: pi_worker_host
+  when: reviewed_host.profile == 'pi'

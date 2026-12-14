@@ -1,0 +1,28 @@
+---
+- name: Configure allowed package origins
+  ansible.builtin.template:
+    src: unattended-upgrades.j2
+    dest: /etc/apt/apt.conf.d/50unattended-upgrades
+    force: "{{ updates_replace }}"
+    mode: '0644'
+  when: updates_origins
+  notify: Reload changed automatic update policy
+
+- name: Configure periodic updates
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    force: "{{ updates_replace }}"
+    content: |
+      APT::Periodic::Update-Package-Lists "{{ periodic }}";
+      APT::Periodic::Download-Upgradeable-Packages "{{ periodic }}";
+      APT::Periodic::Unattended-Upgrade "{{ periodic }}";
+      APT::Periodic::AutocleanInterval "7";
+  vars:
+    periodic: "{{ '1' if updates_enabled else '0' }}"
+  register: updates_schedule
+
+- name: Apply explicit service state
+  ansible.builtin.systemd_service:
+    name: unattended-upgrades
+    state: "{{ 'started' if updates_enabled else 'stopped' }}"
+  when: updates_service

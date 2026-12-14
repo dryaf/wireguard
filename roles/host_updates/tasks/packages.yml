@@ -1,0 +1,6 @@
+---
+- name: Install automatic update prerequisites
+  ansible.builtin.apt:
+    name: "{{ ['unattended-upgrades'] + (['update-notifier-common'] if ansible_facts.distribution == 'Ubuntu' else []) }}"
+    state: present
+    lock_timeout: 300

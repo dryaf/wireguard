@@ -430,7 +430,7 @@ class ReleaseTests(unittest.TestCase):
         # Exercise Ansible module packaging, YAML parsing and the playbook's
         # exact argument types. Only temporary paths and simulated commands.
         root = self.root
-        for path in ["Dockerfile", "templates", "filter_plugins"]:
+        for path in ["Dockerfile", "templates", "filter_plugins", "tasks"]:
             (root / path).symlink_to(ROOT / path)
         (root / "roles/dnsfilter/tasks").mkdir(parents=True)
         (root / "library").mkdir()

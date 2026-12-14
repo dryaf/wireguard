@@ -3,6 +3,8 @@
   hosts: servers
   become: true
   gather_facts: false
+  pre_tasks:
+    - ansible.builtin.import_tasks: tasks/require_gateway.yml
   tasks:
     - name: Apply the Rosenpass lifecycle to an existing deployment
       ansible.builtin.import_tasks: tasks/reconcile_rosenpass.yml

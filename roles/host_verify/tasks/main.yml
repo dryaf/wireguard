@@ -1,0 +1,32 @@
+---
+- name: Verify installed packages and effective update schedule
+  host_inspect:
+    spec: "{{ reviewed_host }}"
+    expected_origins: "{{ host_expected_origins }}"
+    expected_versions: "{{ inspected.versions }}"
+    verify: true
+    finishing: "{{ not ansible_check_mode and inspected.policy in ['fresh', 'resume'] }}"
+  register: verified_policy
+  failed_when: >-
+    verified_policy.failed or verified_policy.policy !=
+    ('enabled' if inspected.policy in ['fresh', 'resume'] else inspected.policy)
+
+- name: Finish fresh policy only after the enabled service and timer pass
+  ansible.builtin.file:
+    path: /var/lib/server-host-updates.pending
+    state: absent
+  when: not ansible_check_mode and inspected.policy in ['fresh', 'resume']
+
+- name: Verify actual authorization and subordinate ranges
+  host_account:
+    spec: "{{ reviewed_host }}"
+    public_key: "{{ lookup('file', '/run/wireguard/deploy.pub').split()[:2] | join(' ') }}"
+  register: verified
+  failed_when: >-
+    verified.failed or not verified.authorized or
+    (enrolled is defined and (verified.uid != enrolled.uid or verified.ranges != enrolled.ranges))
+
+- name: Return only observed IDs to the controller for a separate login
+  host_receipt:
+    kind: verified
+    content: "{{ {'uid': verified.uid, 'ranges': verified.ranges, 'missing': verified_policy.missing} | to_json }}"

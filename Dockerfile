@@ -160,6 +160,12 @@ RUN apt-get update --error-on=any \
     && apt-get install --yes --no-install-recommends wireguard-tools qrencode zbar-tools python3-pyroute2 iproute2 iptables procps systemd dbus ufw fail2ban python3-systemd unattended-upgrades openssh-server apparmor \
     && rm -rf /var/lib/apt/lists/* /tmp/ansible /tmp/wireguard /tmp/cache
 
+# Keep the host rehearsal independent of gateway files and packages.
+FROM network-tools AS host-tests
+RUN dpkg --purge wireguard-tools && test ! -e /etc/wireguard
+COPY --from=controller /workspace /workspace
+COPY --from=controller /opt/collections /opt/collections
+
 FROM network-tools AS network-tests
 COPY --from=controller /workspace /workspace
 COPY --from=controller /opt/collections /opt/collections

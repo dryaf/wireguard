@@ -345,14 +345,25 @@ class LocalPlaybookTests(unittest.TestCase):
 
     def test_disabled_update_schedule_survives_setup_but_restore_can_replace_it(self):
         tasks = yaml.safe_load((ROOT / "tasks/configure_wireguard.yml").read_text())
-        periodic = next(t for t in tasks if t["name"] == "Configure periodic updates")
+        adapter = next(t for t in tasks if t.get("ansible.builtin.import_role", {}).get("name") == "host_updates")
+        role = yaml.safe_load((ROOT / "roles/host_updates/tasks/main.yml").read_text())
+        periodic = next(t for t in role if t["name"] == "Configure periodic updates")
+        periodic["vars"].update(adapter["vars"])
         target = self.root / "20auto-upgrades"
-        periodic["copy"]["dest"] = str(target)
+        periodic["ansible.builtin.copy"]["dest"] = str(target)
         disabled = 'APT::Periodic::Unattended-Upgrade "0";\n'
         target.write_text(disabled)
         self.play([periodic], wireguard_previously_configured=True)
         self.assertEqual(target.read_text(), disabled)
         self.play([periodic], wireguard_previously_configured=True, wireguard_restore_updates=True)
+        self.assertIn('Unattended-Upgrade "1";', target.read_text())
+
+        self.play([periodic], wireguard_previously_configured=True, wireguard_restore_updates=False)
+        self.assertIn('Unattended-Upgrade "0";', target.read_text())
+        before = target.stat().st_mtime_ns
+        self.play([periodic], wireguard_previously_configured=True, wireguard_restore_updates=False)
+        self.assertEqual(target.stat().st_mtime_ns, before)
+        self.play([periodic], wireguard_previously_configured=False)
         self.assertIn('Unattended-Upgrade "1";', target.read_text())
 
     def test_empty_external_resolver_never_reuses_filter_gateway(self):

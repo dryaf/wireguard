@@ -1,0 +1,56 @@
+---
+- name: Review and prepare one runtime machine
+  hosts: servers
+  gather_facts: false
+  become: true
+  tasks:
+    - ansible.builtin.import_role:
+        name: host_preflight
+
+    - name: Bind approval to the observed plan
+      ansible.builtin.set_fact:
+        plan_digest: >-
+          {{ [reviewed_host, inspected.missing, inspected.versions, inspected.policy,
+              inspected.transaction | default([]), inspected.policy_digest | default(''),
+              requested_disk.stdout | default(''), account_before.uid, account_before.enrollment | default(false),
+              account_before.authorized, account_before.ranges | default({}), persistence.stat.exists]
+             | to_json(sort_keys=true) | hash('sha256') }}
+
+    - name: Keep the plan digest in private controller scratch space
+      host_receipt:
+        kind: plan
+        content: "{{ plan_digest }}"
+      when: ansible_check_mode
+
+    - name: Apply only the reviewed runtime profile
+      when: not ansible_check_mode
+      block:
+        - ansible.builtin.include_tasks: tasks/confirm_operation.yml
+          vars:
+            confirmation_action: "host-apply/{{ reviewed_host.profile }}"
+            confirmation_effect: "Prepare packages, schedule, deployment authorization and user persistence."
+        - name: Require the reviewed controller invocation
+          ansible.builtin.assert:
+            that:
+              - lookup('env', 'SERVER_LOCK') is match('^[a-f0-9]{32}$')
+              - lookup('file', lookup('env', 'SERVER_PLAN')) == plan_digest
+            fail_msg: The reviewed host state changed. Repeat host-plan.
+        - name: Require this controller's lease throughout preparation
+          host_lock:
+            owner: "{{ lookup('env', 'SERVER_LOCK') }}"
+            verify: true
+        - ansible.builtin.import_role:
+            name: host_updates
+            tasks_from: runtime
+          vars:
+            updates_replace: true
+            updates_enabled: true
+        - ansible.builtin.import_role:
+            name: deploy_account
+        - ansible.builtin.import_role:
+            name: rootless_podman
+        - ansible.builtin.import_role:
+            name: host_access
+            tasks_from: reconnect
+        - ansible.builtin.import_role:
+            name: host_verify

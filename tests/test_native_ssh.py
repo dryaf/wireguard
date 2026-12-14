@@ -74,9 +74,12 @@ def run_tests(root, verified_archive):
 
     role = Path("/opt/collections/ansible_collections/devsec/hardening/roles/ssh_hardening")
     hardening = yaml.safe_load((root / "server_hardening.yml").read_text())[0]
-    ssh_role = next(item for item in hardening["tasks"]
+    adapter = next(item for item in hardening["tasks"]
+                   if item.get("ansible.builtin.import_role", {}).get("name") == "host_access")
+    access = yaml.safe_load((root / "roles/host_access/tasks/main.yml").read_text())
+    ssh_role = next(item for item in access
                     if item.get("ansible.builtin.import_role", {}).get("name") == "devsec.hardening.ssh_hardening")
-    settings = ssh_role["vars"]
+    settings = dict(ssh_role["vars"], **adapter["vars"], ssh_port=22222)
     Path("/run/sshd").mkdir(exist_ok=True)
     # The real role creates its empty revocation list before reloading sshd.
     Path("/etc/ssh/revoked_keys").touch(mode=0o644)

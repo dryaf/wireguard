@@ -1,0 +1,50 @@
+---
+# Preseed both files before package maintainer scripts can create defaults.
+# Never overwrite a file that has appeared since inspection.
+- name: Start a recoverable fresh schedule
+  ansible.builtin.copy:
+    dest: /var/lib/server-host-updates.pending
+    content: "daily-v1\n"
+    mode: '0600'
+    force: false
+  when: inspected.policy == 'fresh'
+
+- name: Complete only missing managed policy files
+  ansible.builtin.import_tasks: main.yml
+  when: inspected.policy in ['fresh', 'resume']
+  vars:
+    updates_owner: Server
+    updates_replace: false
+    updates_origins: true
+    updates_enabled: true
+    updates_service: false
+
+- name: Install the single reviewed package transaction
+  ansible.builtin.command:
+    expand_argument_vars: false
+    argv: "{{ ['apt-get', '--yes', '-o', 'DPkg::Lock::Timeout=300', '-o', 'Dpkg::Options::=--force-confold'] + inspected.install_args }}"
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when: inspected.missing | length > 0
+
+- name: Check installed versions and effective origins before starting updates
+  host_inspect:
+    spec: "{{ reviewed_host }}"
+    expected_origins: "{{ host_expected_origins }}"
+    expected_versions: "{{ inspected.versions }}"
+    check_only: true
+    finishing: "{{ inspected.policy in ['fresh', 'resume'] }}"
+  register: installed_policy
+  failed_when: >-
+    installed_policy.failed or installed_policy.policy !=
+    ('enabled' if inspected.policy in ['fresh', 'resume'] else inspected.policy)
+
+- name: Start managed automatic updates and persistent timers
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: started
+  loop:
+    - unattended-upgrades.service
+    - apt-daily.timer
+    - apt-daily-upgrade.timer
+  when: inspected.policy in ['fresh', 'resume']

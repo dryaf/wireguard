@@ -4,6 +4,8 @@
   become: true
   gather_facts: false
   serial: 1
+  pre_tasks:
+    - ansible.builtin.import_tasks: tasks/require_gateway.yml
   tasks:
     - name: Validate the requested list operation
       ansible.builtin.assert:

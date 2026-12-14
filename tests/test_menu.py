@@ -37,7 +37,7 @@ def servers():
     for line in os.environ["SERVERS"].splitlines():
         alias, address = line.split("\t")
         host, port = address.rsplit(":", 1)
-        yield alias, host, int(port), {}
+        yield alias, host, int(port), ({"server_profile": "app", "ansible_user": "admin", "ansible_port": int(port)} if os.environ.get("APP_FIXTURE") else {})
 
 container_cli.servers = lambda: list(servers())
 try:
@@ -190,6 +190,35 @@ esac
         self.assertEqual(inventory.read_text(), "unchanged")
         self.assertEqual(self.log.read_text().splitlines(), [
             "menu-select|", "trust-host|two", "check-ssh|two", "check-ssh|two"])
+
+    def test_runtime_wizard_retries_only_the_failed_stage_and_gateway_refuses(self):
+        inventory = self.root / "inventory.ini"
+        inventory.write_text("untouched")
+        self.env.update(APP_FIXTURE="1", WG_SERVER="one", FAIL_ONCE="host-plan", DEPLOY_PUBLIC_KEY="/fixture.pub")
+        self.menu("", "setup", success=False)
+        self.assertEqual(self.log.read_text().splitlines(), ["menu-select|one"])
+        output = self.menu("y\nverified\nr\n", "host-setup")
+        self.assertIn("Retrying make host-plan", output)
+        self.assertEqual(self.log.read_text().splitlines()[1:], [
+            "menu-select|one", "trust-host|one", "check-ssh|one", "host-plan|one", "host-plan|one",
+            "host-apply|one", "host-check|one"])
+        self.assertEqual(inventory.read_text(), "untouched")
+
+    def test_wizard_prompted_key_is_scoped_to_one_invocation(self):
+        (self.root / "inventory.ini").touch()
+        program = """
+source scripts/install_wizard
+section() { :; }
+select_server() { WG_SERVER=fixture; WG_MENU_ENDPOINT=fixture:22; }
+confirm_action() { :; }
+wizard_step() { if [[ $1 == host-plan ]]; then echo "selected $DEPLOY_PUBLIC_KEY"; fi; }
+host_wizard
+host_wizard
+"""
+        result = subprocess.run(["bash", "-c", program], cwd=self.root, env=self.env, check=True,
+                                input="/first.pub\n/second.pub\n", text=True, capture_output=True)
+        self.assertIn("selected /first.pub", result.stdout)
+        self.assertIn("selected /second.pub", result.stdout)
 
     def test_wizard_wrong_server_or_failed_trust_never_runs_ssh(self):
         (self.root / "inventory.ini").write_text("existing")

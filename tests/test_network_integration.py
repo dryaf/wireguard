@@ -439,9 +439,9 @@ def platform_checks(environment, verified_archive):
         assert "127.0.0.1:1053" in ports and "127.0.0.1:18080" in ports, ports
     print("PASS: DNS preflight detects occupied UDP and TCP ports")
 
-    hardening = yaml.safe_load((ROOT / "server_hardening.yml").read_text())[0]
-    jail = next(task["copy"]["content"] for task in hardening["tasks"] if task["name"] == "Configure Fail2Ban to protect SSH")
-    Path("/etc/fail2ban/jail.local").write_text(environment.from_string(jail).render(ansible_port=2222))
+    hardening = yaml.safe_load((ROOT / "roles/host_access/tasks/fail2ban.yml").read_text())
+    jail = next(task["copy"]["content"] for task in hardening if task["name"] == "Configure Fail2Ban to protect SSH")
+    Path("/etc/fail2ban/jail.local").write_text(environment.from_string(jail).render(access_port=2222))
     run_command(["fail2ban-client", "-t"])
     run_command(["systemctl", "start", "fail2ban"])
     for attempt in range(30):
@@ -459,7 +459,7 @@ def platform_checks(environment, verified_archive):
     with tempfile.TemporaryDirectory() as temporary:
         for distribution, codename in (("Debian", "trixie"), ("Ubuntu", "noble")):
             policy = Path(temporary) / "policy"
-            policy.write_text(environment.get_template("unattended-upgrades.j2").render(ansible_facts={"distribution": distribution}))
+            policy.write_text(environment.from_string((ROOT / "roles/host_updates/templates/unattended-upgrades.j2").read_text()).render(ansible_facts={"distribution": distribution}))
             code = '''
 import apt_pkg, importlib.machinery, types, sys
 loader = importlib.machinery.SourceFileLoader("upgrader", "/usr/bin/unattended-upgrade")
@@ -508,13 +508,20 @@ assert not any(module.match_whitelist_string(pattern, origin) for pattern in pat
             "hosts": "localhost", "gather_facts": False,
             "vars": {"ansible_connection": "local", "ansible_python_interpreter": sys.executable,
                      "ssh_port": 2222, "wireguard_port": 51820},
-            "tasks": [{"ansible.builtin.import_tasks": str(ROOT / "tasks/wireguard_firewall_rules.yml")}],
+            "tasks": [{"ansible.builtin.import_tasks": str(ROOT / "tasks" / name)}
+                      for name in ("prepare_gateway_firewall.yml", "wireguard_firewall_rules.yml")],
         }]))
         for attempt in range(2):
             result = subprocess.run(["ansible-playbook", "-i", "localhost,", str(playbook)],
                                     env=dict(os.environ, ANSIBLE_FILTER_PLUGINS=str(ROOT / "filter_plugins")),
                                     text=True, capture_output=True, timeout=90)
             assert result.returncode == 0, result.stdout + result.stderr
+            marker = Path("/etc/.wireguard-firewall")
+            assert marker.read_text() == "Managed WireGuard gateway firewall\n"
+            if attempt == 0:
+                marker_stat = marker.stat()
+            else:
+                assert marker_stat.st_ino == marker.stat().st_ino and marker_stat.st_mtime_ns == marker.stat().st_mtime_ns
         rules = WireGuardManager(config.parent).firewall.owned_rules()
         assert "ufw allow 9999/udp" not in run_command(["ufw", "show", "added"])
         masquerades = [line for line in rules["nat"] if "-j MASQUERADE" in line]

@@ -10,26 +10,13 @@
           - enabled in ['yes', 'no']
         fail_msg: 'Set enabled to the string yes or no.'
 
-    - name: Configure periodic updates
-      copy:
-        dest: /etc/apt/apt.conf.d/20auto-upgrades
-        content: |
-          APT::Periodic::Update-Package-Lists "{{ '1' if enabled == 'yes' else '0' }}";
-          APT::Periodic::Download-Upgradeable-Packages "{{ '1' if enabled == 'yes' else '0' }}";
-          APT::Periodic::Unattended-Upgrade "{{ '1' if enabled == 'yes' else '0' }}";
-          APT::Periodic::AutocleanInterval "7";
-
-    - name: Restart unattended-upgrades service
-      systemd:
-        name: unattended-upgrades
-        state: restarted
-      when: enabled == "yes"
-
-    - name: Stop unattended-upgrades service
-      systemd:
-        name: unattended-upgrades
-        state: stopped
-      when: enabled == "no"
+    - ansible.builtin.import_role:
+        name: host_updates
+      vars:
+        updates_replace: true
+        updates_enabled: "{{ enabled == 'yes' }}"
+        updates_origins: false
+        updates_service: true
 
     - name: Display status
       debug:

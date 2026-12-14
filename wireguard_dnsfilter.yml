@@ -7,6 +7,8 @@
   vars:
     dnsfilter_action: status
 
+  pre_tasks:
+    - ansible.builtin.import_tasks: tasks/require_gateway.yml
   tasks:
     - name: Validate the requested DNS operation before changing anything
       ansible.builtin.assert:

@@ -1,0 +1,23 @@
+---
+- name: Configure Fail2Ban to protect SSH
+  copy:
+    dest: /etc/fail2ban/jail.local
+    content: |
+      [sshd]
+      enabled = true
+      port = {{ access_port }}
+      filter = sshd
+      backend = systemd
+      maxretry = 3
+      bantime = 1h
+  notify: Restart fail2ban
+
+- name: Validate Fail2Ban configuration before starting it
+  command: fail2ban-client -t
+  changed_when: false
+
+- name: Ensure Fail2Ban is started and enabled
+  systemd:
+    name: fail2ban
+    enabled: yes
+    state: started

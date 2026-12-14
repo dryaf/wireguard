@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# The supplied CLI stays on the operator workstation.
+set -euo pipefail
+umask 077
+[[ ${DEPLOY_BIN:-} == /* && -f $DEPLOY_BIN && -x $DEPLOY_BIN ]] || {
+    echo 'Set DEPLOY_BIN to the absolute path of an executable Deploy CLI.' >&2
+    exit 1
+}
+dir=$(mktemp -d)
+trap 'rm -rf -- "$dir"' EXIT
+unset WG_SERVER
+export DEPLOY_SERVERS=app1,pi WG_INVENTORY="$dir/hosts.ini" WG_KNOWN_HOSTS="$dir/known_hosts"
+cat > "$WG_INVENTORY" <<'INI'
+[servers]
+app1 ansible_host=app1.example.net ansible_user=admin ansible_port=2222 server_profile=app server_deploy_user=webdeploy
+pi ansible_host=192.0.2.40 ansible_user=piadmin ansible_port=22 server_profile=pi server_deploy_user=deploy
+INI
+ssh-keygen -q -t ed25519 -N '' -f "$dir/fixture"
+for host in '[app1.example.net]:2222' 192.0.2.40; do
+    printf '%s ' "$host"
+    cat "$dir/fixture.pub"
+done > "$WG_KNOWN_HOSTS"
+ssh-keygen -q -H -f "$WG_KNOWN_HOSTS" >/dev/null 2>&1
+./scripts/container deploy-export --stdout > "$dir/candidate.yaml"
+(
+    cd "$dir"
+    "$DEPLOY_BIN" --servers "$dir/candidate.yaml" validate --server
+    grep -Fq 'user: webdeploy' candidate.yaml
+    grep -Fq 'ssh_port: 2222' candidate.yaml
+    cp candidate.yaml server.yaml
+    printf '    monitor_worker:\n      targets: [app1]\n' >> server.yaml
+    "$DEPLOY_BIN" --servers "$dir/server.yaml" validate --server
+    "$DEPLOY_BIN" --servers "$dir/server.yaml" setup pi --dry-run | tee preview
+    grep -Fq "preview for pi (deploy@192.0.2.40)" preview
+    grep -Fq "Monitoring: this worker, app1" preview
+)

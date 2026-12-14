@@ -1,4 +1,5 @@
 ---
+- ansible.builtin.import_tasks: require_gateway.yml
 - name: Limit recovery to the selected replacement gateway
   ansible.builtin.assert:
     that:

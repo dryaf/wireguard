@@ -1,0 +1,25 @@
+---
+- name: Harden SSH with current systemd unit dependencies
+  ansible.builtin.import_role:
+    name: devsec.hardening.ssh_hardening
+  # The pinned role removes ssh.service's socket dependency on disk. Its
+  # following service start must reload systemd's cached dependency graph.
+  # Scope the default to this role, including its legacy "systemd" alias.
+  module_defaults:
+    ansible.builtin.systemd:
+      daemon_reload: true
+    ansible.builtin.systemd_service:
+      daemon_reload: true
+  vars:
+    ssh_host_key_files: "{{ access_host_keys }}"
+    ssh_host_key_algorithms: "{{ access_algorithms }}"
+    ssh_server_ports: ["{{ access_port | string }}"]
+    ssh_server_password_login: false
+    sshd_authenticationmethods: publickey
+    ssh_permit_root_login: "{{ 'prohibit-password' if ansible_user == 'root' else 'no' }}"
+    ssh_allow_users: "{{ access_users }}"
+    ssh_client_alive_interval: 300
+    ssh_client_alive_count: 5
+    ssh_max_auth_retries: 3
+
+- ansible.builtin.import_tasks: reconnect.yml

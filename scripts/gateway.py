@@ -160,6 +160,11 @@ def select_server(servers, requested=None, *, menu=False, switch=False):
     return server
 
 
+def require_gateway(server):
+    if server[3].get("server_profile", "vpn") != "vpn":
+        raise ValueError("Select an unprofiled or VPN gateway. Runtime hosts cannot be converted in place.")
+
+
 def gateway_command(server, ssh_command, *args):
     sudo = [] if server[3]["ansible_user"] == "root" else ["sudo", "-n", "--"]
     return [*ssh_command(server), "-T", server[1], shlex.join([*sudo, *args])]

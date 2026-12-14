@@ -1,0 +1,7 @@
+---
+- name: Reserve gateway operations for legacy or VPN inventory entries
+  ansible.builtin.assert:
+    that: server_profile | default('vpn') == 'vpn'
+    fail_msg: Select a VPN gateway. Runtime hosts cannot be converted in place.
+    quiet: true
+  tags: always

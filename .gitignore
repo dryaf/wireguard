@@ -93,3 +93,6 @@ _prompt.txt
 _prompt_response.txt
 
 !files/wg0-reload.conf
+# Public identity inputs and interrupted inventory staging files
+*.pub
+inventory*.ini.????????

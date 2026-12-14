@@ -11,7 +11,7 @@ import sys
 import time
 
 from cli_output import configure_colors, notice, progress
-from gateway import (confirm_operation, endpoint, inventory_servers, known_host_name, select_server, server_choices,
+from gateway import (confirm_operation, endpoint, inventory_servers, known_host_name, require_gateway, select_server, server_choices,
                      ssh_args, ssh_port, update_trust, valid_host)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -167,6 +167,9 @@ def ssh_command(server):
 
 def check_ssh(extra=()):
     server = command_target(extra)
+    if server[3].get("server_profile") in ("app", "pi"):
+        from host_profiles import resolve
+        resolve(server)
     name, host, _, variables = server
     args = ssh_command(server)
     user = variables["ansible_user"]
@@ -265,6 +268,22 @@ def check_syntax(path):
 
 
 def main(command, extra):
+    if command == "deploy-export":
+        from deploy_export import export
+        if extra != ["--stdout"]:
+            raise ValueError("Only --stdout is supported.")
+        export(inventory_servers(INVENTORY, lambda *a, **kw: run(*a, stderr=subprocess.PIPE, **kw)), KNOWN_HOSTS)
+        return
+    if command in {"host-plan", "host-apply", "host-check"}:
+        from host_profiles import execute
+        server = command_target(extra)
+        try:
+            execute(command, server, lambda: command_target(["--limit", server[0]]), run, KNOWN_HOSTS)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            notice(f"Readiness unverified. Review the failed step and SSH access. Completed changes remain. "
+                   f"Retry WG_SERVER={server[0]} make {command}.", "warning", file=sys.stderr)
+            raise
+        return
     if command in {"server-security-scan", "server-osv-scan", "podman-osv-scan"}:
         from security_collect import collect
         collect(command, command_target(extra), ssh_command)
@@ -276,6 +295,8 @@ def main(command, extra):
         if command != "dnsfilter-renew" and not sys.stdin.isatty():
             raise ValueError(f"Run make {command} in an interactive terminal")
         server = None if command == "server-backup-verify" else command_target(extra)
+        if server is not None:
+            require_gateway(server)
         if command.startswith("server-"):
             from server_backup import manage
             manage(command, server, ssh_command, INVENTORY)
@@ -285,13 +306,18 @@ def main(command, extra):
     elif command in {"dnsfilter-update-resolvers", "dnsfilter-rollback-resolvers"}:
         action = "refresh" if command == "dnsfilter-update-resolvers" else "rollback"
         server, extra = playbook_target(extra)
+        require_gateway(server)
         run("ansible-playbook", "-i", INVENTORY, "wireguard_resolvers.yml", "--limit", server[0],
             "--extra-vars", json.dumps({"dnsfilter_resolver_action": action}), *extra, operation=command)
     elif command == "dnsfilter-admin-setup":
         from dnsfilter_admin import configure
-        configure(command_target(extra), ssh_command, INVENTORY)
+        server = command_target(extra)
+        require_gateway(server)
+        configure(server, ssh_command, INVENTORY)
     elif command in PLAYBOOKS:
         server, extra = playbook_target(extra)
+        if command.startswith(("vpn-", "dnsfilter-")) or command == "server-hardening":
+            require_gateway(server)
         if command == "vpn-server-setup":
             settings = {"dnsfilter_enabled": ask_dnsfilter()}
             if settings["dnsfilter_enabled"] and "DNSFILTER_MODE" in os.environ:
@@ -328,6 +354,9 @@ def main(command, extra):
         if not extra:
             raise ValueError("Usage: scripts/container playbook PLAYBOOK.yml [ANSIBLE_ARGS...]")
         server, extra = playbook_target(extra)
+        # Generic playbooks accept arbitrary extra vars, including profile and
+        # connection overrides. Runtime hosts use the restricted commands.
+        require_gateway(server)
         # A limit after Ansible's end-of-options marker is a filename.
         index = extra.index("--") if "--" in extra else len(extra)
         extra[index:index] = ["--limit", server[0]]
@@ -369,7 +398,15 @@ def main(command, extra):
         if extra not in ([], ["--switch"]):
             raise ValueError("Use menu-select [--switch]")
         server = select_server(servers(), menu=True, switch=bool(extra))
+        if os.environ.get("WG_WIZARD") == "vpn":
+            require_gateway(server)
+        if os.environ.get("WG_WIZARD") == "host":
+            from host_profiles import resolve
+            resolve(server)
         print(f"{server[0]}\t{endpoint(server)}")
+    elif command == "host-init":
+        from host_profiles import initialize
+        initialize(Path(INVENTORY))
     elif command == "init":
         init()
     elif command == "check-ssh":
@@ -443,6 +480,9 @@ def entrypoint(command, extra):
         reason = f"signal {-code}" if code < 0 else f"exit {code}"
         notice(f"{command} failed ({reason}). {failure_hint(command, error)}", "error", file=sys.stderr)
         return 128 - code if code < 0 else code
+    except subprocess.TimeoutExpired:
+        notice(f"{command} timed out. Check access and retry.", "error", file=sys.stderr)
+        return 1
     except EOFError:
         notice(f"{command} needs more input. Run it in an interactive terminal or supply the required inputs.",
                "error", file=sys.stderr)

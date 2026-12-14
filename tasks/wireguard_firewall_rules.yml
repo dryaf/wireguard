@@ -1,13 +1,4 @@
 ---
-- name: Check firewall inputs and support for first-match block insertion
-  assert:
-    that:
-      - ansible_version.full is version('2.14', '>=')
-      - (ssh_port | wireguard_number(1, 65535)) > 0
-      - (wireguard_port | wireguard_number(1, 65535)) > 0
-      - (rosenpass_port | default(9999) | wireguard_number(1, 65535)) not in [53, 1053, 18080, wireguard_port | int]
-    fail_msg: "Firewall configuration requires ansible-core >= 2.14 and valid SSH/WireGuard ports."
-
 - name: Enable IPv6 firewalling and deny unapproved forwarding
   lineinfile:
     path: /etc/default/ufw

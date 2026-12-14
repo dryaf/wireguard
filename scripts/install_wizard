@@ -1,7 +1,7 @@
 # Sourced by scripts/menu. Each step uses the same Make target as manual setup.
 wizard_step() {
     local target=$1 on='' answer status attempt=1
-    if [[ $target != init ]]; then on=" on $WG_SERVER"; fi
+    if [[ $target != init && $target != host-init ]]; then on=" on $WG_SERVER"; fi
     while true; do
         run_target "$target" "$on" "${3:-}"
         status=$?
@@ -22,7 +22,8 @@ wizard_step() {
 
 install_wizard() {
     local inventory=${WG_INVENTORY:-inventory.ini} destination started=$SECONDS elapsed
-    section 'GUIDED INSTALLATION'
+    local -x WG_WIZARD=vpn
+    section 'GUIDED INSTALLATION — VPN GATEWAY'
     printf '%s\n' \
         '  Start with a prepared Debian VPS and your SSH key loaded in the agent.' \
         '  Keep the provider console open. You will need the RSA host fingerprint.' \
@@ -81,4 +82,30 @@ install_wizard() {
     printf '  Review warnings and follow the console checks and reboot instructions in README step 5.\n'
     printf '  After reboot, run make check-ssh and make vpn-check with WG_SERVER=%s.\n' "$WG_SERVER"
     printf '  Then use make vpn-client-add to enroll a device and test the tunnel.\n'
+}
+
+host_wizard() {
+    local inventory=${WG_INVENTORY:-inventory.ini}
+    local -x WG_WIZARD=host DEPLOY_PUBLIC_KEY="${DEPLOY_PUBLIC_KEY:-}"
+    section 'APPLICATION AND PI RUNTIME PREPARATION'
+    printf '%s\n' '  Keep console access. Verify SSH policy and firewall exposure separately.' \
+        '  Load the administrator and deployment identities in your SSH agent.'
+    if [[ ! -e $inventory ]]; then
+        confirm_action "Create a new inventory at $inventory" || return 1
+        wizard_step host-init 'Check the alias, profile, endpoint and two different usernames.' || return 1
+    fi
+    select_server || return 1
+    if [[ -z ${DEPLOY_PUBLIC_KEY:-} ]]; then
+        read -r -p '  Absolute path to the deployment public key (.pub): ' DEPLOY_PUBLIC_KEY || return 1
+        export DEPLOY_PUBLIC_KEY
+    fi
+    section 'Verify the SSH host key'
+    printf '  In the console run ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub\n'
+    confirm_action "Verify and save the SSH host key for $WG_SERVER ($WG_MENU_ENDPOINT)" || return 1
+    wizard_step trust-host 'Check the console fingerprint before retrying.' || return 1
+    wizard_step check-ssh 'Check the administrator login and passwordless sudo.' || return 1
+    wizard_step host-plan 'Check the inventory, Debian image, account and public key.' || return 1
+    wizard_step host-apply 'Review the failed prerequisite. Retry with the same account and key.' || return 1
+    wizard_step host-check 'Check the new SSH session, mappings, services and available storage.' || return 1
+    printf '  To export this endpoint, run WG_SERVER=%s make deploy-export.\n' "$WG_SERVER"
 }

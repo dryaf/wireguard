@@ -1,4 +1,20 @@
-# Server — Set up a hardened WireGuard VPS
+# Server — VPN gateways and Deploy hosts
+
+Choose a workflow for each machine.
+
+- **VPN gateway** — Follow the [gateway guide](#wireguard-gateway) below and run
+  `make setup`. Existing unprofiled inventories and the `vpn` alias still work.
+- **Application machine or Raspberry Pi** — Follow [runtime preparation](docs/HOSTS.md)
+  and run `make host-setup`. This prepares a separate rootless account on Debian 13
+  without changing SSH policy, forwarding or the firewall. Use `make host-plan`,
+  `make host-apply` and `make host-check` for individual steps.
+- **Deploy handoff** — After verifying the hosts, run
+  `DEPLOY_SERVERS=app1,pi make deploy-export`. Review the new private inventory
+  using the [application and monitoring examples](docs/HOSTS.md#handoff-to-deploy).
+
+See [verification and outstanding hardware checks](progress.md) for qualification limits.
+
+## WireGuard gateway
 
 Follow these steps to install **WireGuard, a private DNS filter, a firewall,
 SSH hardening, Fail2Ban and automatic security updates** on a fresh VPS.
@@ -21,7 +37,7 @@ Python, Ansible and scanners run inside containers on your computer. On the VPS,
 WireGuard and system management run natively; dnsfilter runs in a restricted container.
 
 Run `make` or `make menu` in the project directory for an interactive menu.
-Choose **Set up a new server → Guided installation** after preparing your VPS
+Choose **Set up a new server → Guided installation — VPN gateway** after preparing your VPS
 in steps 1 and 2, or **Check server health** for an existing installation.
 
 ## Security Context / Why No Curve25519-only?

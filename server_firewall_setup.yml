@@ -14,6 +14,7 @@
         confirmation_effect: "Replace managed firewall rules and deny other incoming traffic. Connections may be interrupted."
 
     - ansible.builtin.import_tasks: tasks/load_wireguard_settings.yml
+    - ansible.builtin.import_tasks: tasks/prepare_gateway_firewall.yml
 
   tasks:
     - name: Install UFW

@@ -5,6 +5,8 @@
   vars:
     client_name: "{{ lookup('env', 'CLIENT_NAME') }}"
     wireguard_allow_legacy_names: true
+  pre_tasks:
+    - ansible.builtin.import_tasks: tasks/require_gateway.yml
   tasks:
     - name: Validate client name
       import_tasks: tasks/validate_client_name.yml

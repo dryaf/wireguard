@@ -3,6 +3,8 @@
   hosts: servers
   become: true
   gather_facts: true
+  pre_tasks:
+    - ansible.builtin.import_tasks: tasks/require_gateway.yml
   tasks:
     - name: Confirm revoke-insecure before applying changes
       ansible.builtin.include_tasks: tasks/confirm_operation.yml

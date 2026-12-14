@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := menu
-controller_commands := build init server-list trust-host check-ssh clean_known_hosts
+controller_commands := deploy-export host-plan host-apply host-check build init server-list trust-host check-ssh clean_known_hosts
 server_commands := server-security-scan server-osv-scan podman-osv-scan security-reports security-critical \
     server-ipv6-status server-ipv6-disable server-ipv6-restore \
     server-hardening server-backup server-backup-verify server-restore \
@@ -11,16 +11,33 @@ dns_commands := dnsfilter-admin-setup dnsfilter-check-update dnsfilter-upgrade d
     dnsfilter-renewal-setup dnsfilter-renew dnsfilter-renewal-disable \
     dnsfilter-enable-ads dnsfilter-disable-ads dnsfilter-enable-porn dnsfilter-disable-porn \
     dnsfilter-enable-malware dnsfilter-disable-malware
-development_commands := test dnsfilter-test integration-test firewall-test syntax-check deps-lock deps-check audit osv-scan
+development_commands := host-native-test test dnsfilter-test integration-test firewall-test syntax-check deps-lock deps-check audit osv-scan
 container_commands := $(controller_commands) $(server_commands) $(vpn_commands) $(dns_commands) $(development_commands)
 
-.PHONY: $(container_commands) cli-test recovery-test menu setup help
+.PHONY: $(container_commands) cli-test deploy-contract-test host-test recovery-test menu setup host-setup host-init help
 
 menu: ## Open the interactive menu (show help without a terminal)
 	@bash ./scripts/menu
 
-setup: ## Run the guided server installation in an interactive terminal
+setup: ## Run the guided VPN gateway installation in an interactive terminal
 	@bash ./scripts/menu setup
+
+host-setup: ## Guide runtime preparation for an application host or Raspberry Pi
+	@bash ./scripts/menu host-setup
+
+host-init:
+	@./scripts/container host-init
+
+deploy-export: ## Publish a new private Deploy v3 inventory candidate (set DEPLOY_SERVERS or WG_SERVER)
+deploy-contract-test: ## Validate synthetic inventories with DEPLOY_BIN=/absolute/path/to/deploy
+	@bash ./scripts/deploy_contract
+
+host-plan: ## Inspect one app or Pi and review proposed runtime changes
+host-apply: ## Confirm, prepare and verify an app or Pi
+host-check: ## Check host and deployment SSH session without repairs
+host-native-test: ## Exercise account creation and SSH in a disposable rootless systemd fixture
+host-test: ## Run isolated runtime and inventory tests
+	@./scripts/container test -p 'test_host*.py'
 
 build: ## Build the pinned controller image
 init: ## Initialize inventory.ini

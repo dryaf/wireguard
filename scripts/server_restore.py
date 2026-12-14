@@ -9,7 +9,7 @@ import subprocess
 
 from cli_output import notice, progress
 from dnsfilter_admin import install_renewal
-from gateway import endpoint, gateway_command
+from gateway import endpoint, gateway_command, require_gateway
 import server_state as state
 
 PLAYBOOKS = {"firewall": "server_firewall_setup.yml", "hardening": "server_hardening.yml",
@@ -43,6 +43,7 @@ def run_steps(proc, plain, execute):
 
 
 def recover(server, ssh_command, inventory, plain, settings, renewal):
+    require_gateway(server)
     name = server[0]
     notice(f"Restore or resume VPN, peer access and DNS state on {name} ({endpoint(server)}).\n"
            "Use a fresh server with console access. Recovery enables UFW and applies server setup.\n"

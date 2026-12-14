@@ -73,9 +73,13 @@
     # Removed 'iptables-persistent' to avoid conflict with UFW
     - name: Install necessary packages
       ansible.builtin.apt:
-        name: "{{ ['wireguard', 'iproute2', 'iptables', 'procps', 'qrencode', 'unattended-upgrades'] + (['update-notifier-common'] if ansible_facts.distribution == 'Ubuntu' else []) }}"
+        name: "{{ ['wireguard', 'iproute2', 'iptables', 'procps', 'qrencode'] }}"
         state: present
         lock_timeout: 300
+
+    - ansible.builtin.import_role:
+        name: host_updates
+        tasks_from: packages
 
     - name: Install safe WireGuard reload
       ansible.builtin.import_tasks: tasks/install_wireguard_reload.yml
@@ -170,12 +174,3 @@
       vars:
         dnsfilter_resolver_action: ensure
       when: dnsfilter_enabled and dnsfilter_full | default(false)
-
-  handlers:
-    - name: Restart unattended-upgrades
-      when:
-        - not wireguard_previously_configured or wireguard_restore_updates is defined
-        - wireguard_restore_updates | default(true)
-      systemd:
-        name: unattended-upgrades
-        state: restarted

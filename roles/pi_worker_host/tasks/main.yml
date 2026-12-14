@@ -1,0 +1,22 @@
+---
+- name: Inspect requested backup mount before installing packages
+  ansible.builtin.command:
+    argv: [findmnt, --mountpoint, "{{ reviewed_host.mount }}", --noheadings, --output, SOURCE,TARGET,FSTYPE]
+  register: requested_disk
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  when: reviewed_host.storage == 'mount'
+
+- name: Review Pi storage and worker prerequisites
+  ansible.builtin.debug:
+    msg: >-
+      Monitoring requires a working user bus and SSH. Backup storage
+      {{ requested_disk.stdout | default(reviewed_host.storage) }}.
+      Free space and account access are verified at deployment login.
+
+- name: Require an existing external filesystem for mount preparation
+  ansible.builtin.assert:
+    that: requested_disk.rc == 0 and requested_disk.stdout.endswith(' ext4')
+    fail_msg: Mount the requested ext4 volume or review monitoring-only mode (server_pi_backup_storage=off).
+  when: reviewed_host.storage == 'mount' and not host_check_only | default(false)

@@ -1,0 +1,11 @@
+---
+- name: Validate the administrator and supported systemd platform
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution in access_distributions
+      - ansible_facts.service_mgr == 'systemd'
+      - ansible_user is defined
+      - ansible_user is match('^[A-Za-z_][A-Za-z0-9_.-]*$')
+      - access_port | string is match('^[0-9]{1,5}$')
+      - 1 <= access_port | int <= 65535
+    fail_msg: Check the OS, systemd, administrator and SSH port.

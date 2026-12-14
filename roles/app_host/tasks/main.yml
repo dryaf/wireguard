@@ -1,0 +1,4 @@
+---
+- name: Review image, low port and backup-source requirements
+  ansible.builtin.debug:
+    msg: "Login checks require Podman 5.4.2+, systemd 257+, Quadlet and SQLite -nofollow. No low port changes."

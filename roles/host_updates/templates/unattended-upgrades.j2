@@ -1,4 +1,4 @@
-// Managed by the WireGuard project. Match the installed release, not a moving suite.
+// Managed by {{ updates_owner | default('the WireGuard project') }}. Match the installed release, not a moving suite.
 {% if ansible_facts.distribution == 'Debian' %}
 Unattended-Upgrade::Origins-Pattern {
     "origin=Debian,codename=${distro_codename},label=Debian";

@@ -1,0 +1,6 @@
+---
+- name: Reload changed automatic update policy
+  ansible.builtin.systemd_service:
+    name: unattended-upgrades
+    state: restarted
+  when: updates_replace and updates_enabled

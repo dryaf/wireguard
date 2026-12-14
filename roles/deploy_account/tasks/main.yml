@@ -1,0 +1,11 @@
+---
+- name: Create or enroll the reviewed local account and append the selected key
+  host_account:
+    spec: "{{ reviewed_host }}"
+    public_key: "{{ lookup('file', '/run/wireguard/deploy.pub').split()[:2] | join(' ') }}"
+    enroll: true
+    expected:
+      uid: "{{ account_before.uid }}"
+      authorized: "{{ account_before.authorized }}"
+      ranges: "{{ account_before.ranges | default({}) }}"
+  register: enrolled

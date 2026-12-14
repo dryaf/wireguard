@@ -1,0 +1,19 @@
+---
+- name: Verify a fresh SSH login and administrator access
+  when: not ansible_check_mode
+  block:
+    - name: Apply pending SSH configuration changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check the effective SSH daemon configuration
+      ansible.builtin.command: /usr/sbin/sshd -t
+      changed_when: false
+
+    - name: Close the previous SSH control connection
+      ansible.builtin.meta: reset_connection
+
+    - name: Verify the new SSH connection and administrator access
+      ansible.builtin.wait_for_connection:
+        timeout: 60
+        connect_timeout: 5
+        sleep: 2

@@ -12,15 +12,20 @@
         confirmation_effect: "Restrict SSH to the inventory user, replace firewall settings and remove saved iptables rules. Keep the provider console open."
 
     - ansible.builtin.import_tasks: tasks/load_wireguard_settings.yml
+    - ansible.builtin.import_role:
+        name: host_access
+        tasks_from: validate
+      vars:
+        access_distributions: [Debian, Ubuntu]
+        access_port: "{{ ssh_port }}"
+
     - name: Validate platform and ports before applying hardening roles
       ansible.builtin.assert:
         that:
-          - ansible_facts.distribution in ['Debian', 'Ubuntu']
-          - ansible_facts.service_mgr == 'systemd'
           - (ssh_port | wireguard_number(1, 65535)) > 0
           - (wireguard_port | wireguard_number(1, 65535)) > 0
-          - ansible_user is defined
-          - ansible_user is match('^[A-Za-z_][A-Za-z0-9_.-]*$')
+
+    - ansible.builtin.import_tasks: tasks/prepare_gateway_firewall.yml
 
     - name: Ensure Apt Cache is updated
       apt:
@@ -49,43 +54,13 @@
       net.ipv6.conf.all.forwarding: 1
 
   tasks:
-    - name: Harden SSH with current systemd unit dependencies
-      ansible.builtin.import_role:
-        name: devsec.hardening.ssh_hardening
-      # The pinned role removes ssh.service's socket dependency on disk. Its
-      # following service start must reload systemd's cached dependency graph.
-      # Scope the default to this role, including its legacy "systemd" alias.
-      module_defaults:
-        ansible.builtin.systemd:
-          daemon_reload: true
-        ansible.builtin.systemd_service:
-          daemon_reload: true
+    - ansible.builtin.import_role:
+        name: host_access
       vars:
-        ssh_host_key_files: [/etc/ssh/ssh_host_rsa_key]
-        ssh_host_key_algorithms: [rsa-sha2-512, rsa-sha2-256]
-        ssh_server_ports: ["{{ ansible_port | default(22) | string }}"]
-        ssh_server_password_login: false
-        sshd_authenticationmethods: publickey
-        ssh_permit_root_login: "{{ 'prohibit-password' if ansible_user == 'root' else 'no' }}"
-        ssh_allow_users: "{{ ansible_user }}"
-        ssh_client_alive_interval: 300
-        ssh_client_alive_count: 5
-        ssh_max_auth_retries: 3
-
-    - name: Verify a fresh SSH login after applying the hardening configuration
-      when: not ansible_check_mode
-      block:
-        - name: Apply pending SSH configuration changes
-          ansible.builtin.meta: flush_handlers
-
-        - name: Close the previous SSH control connection
-          ansible.builtin.meta: reset_connection
-
-        - name: Verify the new SSH connection and administrator access
-          ansible.builtin.wait_for_connection:
-            timeout: 60
-            connect_timeout: 5
-            sleep: 2
+        access_port: "{{ ssh_port }}"
+        access_users: "{{ ansible_user }}"
+        access_host_keys: [/etc/ssh/ssh_host_rsa_key]
+        access_algorithms: [rsa-sha2-512, rsa-sha2-256]
 
     # --- CRITICAL FIX: Remove Conflicting Firewall Manager ---
     - name: Remove conflicting iptables-persistent packages
@@ -106,28 +81,11 @@
         name: ['fail2ban', 'python3-systemd', 'ufw']
         state: present
 
-    - name: Configure Fail2Ban to protect SSH
-      copy:
-        dest: /etc/fail2ban/jail.local
-        content: |
-          [sshd]
-          enabled = true
-          port = {{ ansible_port | default(22) }}
-          filter = sshd
-          backend = systemd
-          maxretry = 3
-          bantime = 1h
-      notify: Restart fail2ban
-
-    - name: Validate Fail2Ban configuration before starting it
-      command: fail2ban-client -t
-      changed_when: false
-
-    - name: Ensure Fail2Ban is started and enabled
-      systemd:
-        name: fail2ban
-        enabled: yes
-        state: started
+    - ansible.builtin.import_role:
+        name: host_access
+        tasks_from: fail2ban
+      vars:
+        access_port: "{{ ssh_port }}"
 
     # --- IP Forwarding Fixes ---
     - name: Force Enable IP Forwarding (IPv4)
@@ -151,9 +109,3 @@
 
     - name: Apply shared VPN firewall policy
       import_tasks: tasks/wireguard_firewall_rules.yml
-
-  handlers:
-    - name: Restart fail2ban
-      systemd:
-        name: fail2ban
-        state: restarted

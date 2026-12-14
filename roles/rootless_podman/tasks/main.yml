@@ -1,0 +1,14 @@
+---
+- name: Enable persistent user services only for the selected account
+  ansible.builtin.command:
+    argv: [loginctl, enable-linger, "{{ reviewed_host.user }}"]
+    creates: "/var/lib/systemd/linger/{{ reviewed_host.user }}"
+
+- name: Wait for the selected systemd user manager
+  ansible.builtin.command:
+    argv: [systemctl, is-active, "user@{{ enrolled.uid }}.service"]
+  changed_when: false
+  register: manager
+  until: manager.rc == 0
+  retries: 15
+  delay: 2
