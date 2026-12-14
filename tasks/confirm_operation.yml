@@ -1,0 +1,31 @@
+---
+# Evaluate the effective Ansible inputs, including overrides from extra-vars files.
+- name: Confirm a change to exactly one server
+  when: not ansible_check_mode
+  vars:
+    expected_confirmation: "{{ confirmation_action ~ '/' ~ inventory_hostname ~ confirmation_suffix | default('') }}"
+    supplied_confirmation: "{{ lookup('ansible.builtin.env', 'WG_CONFIRM') }}"
+  block:
+    - name: Require a single target for this operation
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | length == 1
+        fail_msg: Select one inventory alias with WG_SERVER or --limit.
+        quiet: true
+
+    - name: Review the operation and selected server
+      ansible.builtin.pause:
+        prompt: |-
+          {{ confirmation_effect }}
+          Server {{ inventory_hostname }} ({{ ansible_host | default(inventory_hostname) }}, SSH port {{ ansible_port | default(22) }})
+          Type {{ expected_confirmation }} to confirm or press Enter to cancel
+      register: operation_approval
+      when: supplied_confirmation == ''
+
+    - name: Require confirmation for this operation and target
+      ansible.builtin.assert:
+        that:
+          - (operation_approval.user_input | default('') if supplied_confirmation == '' else supplied_confirmation) == expected_confirmation
+        quiet: true
+        fail_msg: >-
+          Cancelled. Expected {{ expected_confirmation }}.
+          For automation set WG_CONFIRM={{ expected_confirmation }} for this command only.

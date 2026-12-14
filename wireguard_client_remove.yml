@@ -9,16 +9,64 @@
     - name: Validate client name
       import_tasks: tasks/validate_client_name.yml
 
+    - name: Require confirmation for exactly this server and client
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | length == 1
+          - ansible_check_mode or lookup('ansible.builtin.env', 'WG_CONFIRM_REMOVE') == inventory_hostname ~ '/' ~ client_name
+        fail_msg: Use make vpn-client-remove and confirm the server and client.
+
+    - name: Locate the DNS policy
+      ansible.builtin.stat:
+        path: /etc/wireguard-dnsfilter/config.yml
+        follow: false
+      register: dns_policy
+      failed_when: dns_policy.stat.exists and not dns_policy.stat.isreg
+
+    - name: Read the current administrator grant privately
+      ansible.builtin.slurp:
+        src: /etc/wireguard-dnsfilter/config.yml
+      when: dns_policy.stat.exists
+      register: saved_policy
+      no_log: true
+
+    - name: Protect the enrolled dashboard administrator during revocation
+      ansible.builtin.set_fact:
+        admin_network: "{{ admin.allowed_clients | first if admin.get('enabled', false) else '' }}"
+      vars:
+        policy: "{{ saved_policy.content | b64decode | from_yaml if dns_policy.stat.exists else {} }}"
+        admin: "{{ policy.get('dashboard', {}).get('admin', {}) }}"
+      no_log: true
+
+    - name: Preview the selected revocation without installing helpers or changing peers
+      ansible.builtin.debug:
+        msg: >-
+          Check mode. Selected client {{ client_name }} on {{ inventory_hostname }} for removal.
+          No client was revoked. The gateway checks eligibility during removal.
+      when: ansible_check_mode
+
+    - name: Stop before changing the gateway in check mode
+      ansible.builtin.meta: end_play
+      when: ansible_check_mode
+
     - name: Install transaction helper
       import_tasks: tasks/install_wireguard_manager.yml
 
     - name: Revoke the client and then remove its files
-      command:
-        argv:
+      ansible.builtin.command:
+        argv: "{{ remove_argv + (['--admin-network', admin_network] if admin_network else []) }}"
+      vars:
+        remove_argv:
           - "{{ ansible_facts.python.executable }}"
           - /usr/local/lib/wireguard-manager/wireguard_manager.py
           - remove
           - "{{ client_name }}"
       no_log: true
       register: client_removal
-      changed_when: (client_removal.stdout | from_json).changed | default(false)
+      failed_when: false
+      changed_when: client_removal.rc == 0 and (client_removal.stdout | from_json).changed
+
+    - name: Report a rejected revocation without exposing the client profile
+      ansible.builtin.fail:
+        msg: "{{ (client_removal.stdout | default('{}', true) | from_json).error | default('Revocation failed. Check the server configuration.') }}"
+      when: client_removal.rc != 0

@@ -1,0 +1,25 @@
+---
+- name: Read public settings from the deployed WireGuard interface
+  ansible.builtin.script:
+    cmd: files/wireguard_settings.py
+    executable: /usr/bin/python3
+  register: wireguard_settings_result
+  changed_when: false
+  check_mode: false
+
+- name: Use explicit settings first, then saved values, then new server defaults
+  ansible.builtin.set_fact:
+    wireguard_previously_configured: "{{ saved.address is defined }}"
+    wireguard_address: "{{ wireguard_address | default(saved.address | default('10.99.0.1/24')) }}"
+    wireguard_port: "{{ wireguard_port | default(saved.port | default(51820)) }}"
+    wireguard_mtu: "{{ wireguard_mtu | default(saved.mtu | default(1280)) }}"
+    rosenpass_port: "{{ rosenpass_port | default(saved.rosenpass_port | default(omit)) }}"
+  vars:
+    saved: "{{ wireguard_settings_result.stdout | from_json }}"
+
+- name: Check whether this kernel exposes IPv6 forwarding
+  ansible.builtin.stat:
+    path: /proc/sys/net/ipv6/conf/all/forwarding
+    get_checksum: false
+    get_mime: false
+  register: wireguard_ipv6_sysctl

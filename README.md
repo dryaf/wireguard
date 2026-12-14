@@ -20,6 +20,10 @@ in the inventory and ensure it has passwordless `sudo` before applying hardening
 Python, Ansible and scanners run inside containers on your computer. On the VPS,
 WireGuard and system management run natively; dnsfilter runs in a restricted container.
 
+Run `make` or `make menu` in the project directory for an interactive menu.
+Choose **Set up a new server → Guided installation** after preparing your VPS
+in steps 1 and 2, or **Check server health** for an existing installation.
+
 ## Security Context / Why No Curve25519-only?
 
 On December 2, 2026, the NSA urged national security system operators to accelerate post-quantum migration. It cited recent private disclosures and adversaries collecting ciphertext for future decryption. Apple, Cloudflare, Google, Microsoft and five other companies endorsed faster migration. On December 5, Anthropic and OpenAI confirmed that unreleased models independently found mathematical weaknesses. The public statements leave the affected algorithms and attack costs unspecified. Claims of a demonstrated practical break of P-256, X25519 or Ed25519 go beyond those disclosures. [NSA advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/), [joint industry statement](https://openai.com/index/joint-statement-post-quantum-cryptography/), [December 5 disclosure](https://openai.com/index/joint-statement-recent-advances-cryptography/).
@@ -124,7 +128,26 @@ not your personal SSH key's fingerprint. Keep the provider console open througho
 
 ## 3. Connect to the right server
 
-Back **on your computer**, in the project directory and the terminal with your agent:
+Back **on your computer**, open the project directory in the terminal with your
+SSH agent. For a guided installation, run the following command.
+
+```bash
+make setup
+```
+
+The wizard covers steps 3 and 4 and runs the final SSH, update and VPN checks.
+It offers to create a missing inventory or lets you select an existing server.
+Check the alias and address at each confirmation. At the DNS prompt, answer
+`yes` for the filtered setup described here. Enter keeps the current route
+and uses external DNS on a new server.
+
+If a command fails, fix the problem and press `r` to retry it. Stopping leaves
+completed changes in place. After success, continue with the
+[console checks and reboot in step 5](#5-check-the-installation-and-reboot).
+
+### Manual setup
+
+To run the same steps individually, start with the inventory.
 
 ```bash
 make init
@@ -140,7 +163,17 @@ SSH port:             22
 
 Replace `YOUR_VPS_IP` with the real public IPv4 address. Pressing Enter accepts the
 default username and port. The first container build takes several minutes.
-Settings are saved in `inventory.ini`; an existing inventory will not be overwritten.
+Settings are saved in `inventory.ini`. An existing inventory will not be overwritten.
+If you mistype a port, enter a number from 1 to 65535 at the next prompt.
+
+**Choosing a server.** Run `make server-list` to see aliases and SSH addresses
+without contacting any server. The menu, wizard and direct commands select a
+single host automatically. With several hosts, enter a number or exact alias.
+Press Enter to cancel. In the menu, press `s` to switch servers.
+
+To select a host explicitly, use `WG_SERVER=vpn make vpn-check`. Scripts with
+multiple servers require an exact alias. The menu remembers your choice only
+for that session and stops if the selected SSH address or port changes.
 
 Your local inventory, `clients/` exports and `.container/` state are excluded from
 Git and container builds. Keep extracted VPN profiles, QR images and saved logs in
@@ -182,6 +215,11 @@ make server-hardening &&
 make check-auto-upgrades
 ```
 
+Check the selected host before confirming. For the alias `vpn`, type
+`vpn-firewall-setup/vpn` at the firewall prompt and `server-hardening/vpn`
+at the hardening prompt. Keep the provider console open. Hardening restricts
+SSH access and removes previously saved iptables rules.
+
 **Stop if a command fails.** Read the error and retry that step after resolving it.
 Do not continue through a failed installation.
 For `Unit ssh.socket is masked` from an earlier version, follow the
@@ -205,9 +243,18 @@ This configures:
   trigger a temporary ban.
 - **Automatic security updates:** enabled. Required reboots remain your responsibility.
 
-Running `make vpn-server-setup` without `DNSFILTER=yes` asks a yes/no question; answer
-`yes` to enable filtering. **Use `DNSFILTER=yes` on later setup runs too.** Answering
-`no` switches VPN DNS forwarding to an external resolver.
+When `make vpn-server-setup` asks about DNS, **Enter preserves the existing
+managed route**, including a custom external resolver. On a new gateway Enter
+uses external DNS at `1.1.1.1`. Answer `yes` to enable filtering or `no` to
+choose an external resolver. Enter at the resolver prompt reuses the saved
+external address if one exists. Scripts can use `DNSFILTER=keep` to preserve the
+route, `DNSFILTER=yes` to enable filtering, or `DNSFILTER=no DNS_SERVER=9.9.9.9`
+to switch to an external resolver.
+
+**Rerunning setup** keeps the deployed WireGuard address, port, MTU and
+Rosenpass port unless you supply overrides. The existing automatic update
+schedule stays in place, including a previous `make disable-auto-upgrades`.
+Use `make enable-auto-upgrades` to turn updates back on.
 
 ## 5. Check the installation and reboot
 
@@ -249,7 +296,10 @@ Switching an existing Rosenpass peer to `psk` requires [removal and fresh enroll
 
 ### Enroll a device
 
-Run `make vpn-client-add` to choose a client name and protection mode interactively. To supply both values non-interactively, use the project controller. The examples use the inventory alias `vpn`; add `--limit vpn` to select one host in a multi-server inventory.
+Run `make vpn-client-add` to choose a client name and protection mode interactively.
+Press Enter at the protection prompt to reuse an enrolled device’s mode.
+For new or previously removed devices, choose a mode explicitly.
+To supply both values non-interactively, use the project controller. The examples use the inventory alias `vpn`; add `--limit vpn` to select one host in a multi-server inventory.
 
 ```bash
 ./scripts/container playbook wireguard_client_add.yml -e client_name=phone -e pqc_mode=psk
@@ -282,6 +332,9 @@ Before upgrading an existing deployment, connect through the VPS management addr
 ./scripts/container playbook wireguard_disable_insecure_clients.yml --check
 ./scripts/container playbook wireguard_disable_insecure_clients.yml
 ```
+
+Review the preview before typing `revoke-insecure/vpn` for the alias `vpn`.
+Press Enter to cancel.
 
 The audit compares the peer blocks in `/etc/wireguard/wg0.conf` with `wg show wg0 preshared-keys`. It reports public identities only.
 
@@ -367,26 +420,59 @@ Internet access; IPv6 Internet traffic is blocked inside the tunnel. Protection 
 the VPN is switched off or removed by the operating system requires your device's
 Always-on VPN / kill-switch setting.
 
+**Optional IPv4-only server.** On Debian or Ubuntu with GRUB, use
+`make server-ipv6-status` and review the [boot and recovery instructions](docs/OPERATIONS.md#kernel-ipv6-policy)
+before running `make server-ipv6-disable`. The command requires an IPv4 SSH
+connection and confirmation. A manual reboot disables IPv6 sockets across
+the server, including `::1`. Keep provider console access available. This
+setting is separate from the IPv6 routes on VPN clients.
+
 ## Everyday commands and updates
+
+In the menu, type a number and press Enter. A **>** opens a submenu.
+For example, choose **DNS filtering → Filter categories → Enable ad filtering**
+and confirm the server name shown in the prompt. Press `b` to go back,
+`s` to switch servers, `h` to show command shortcuts and `q` to quit.
+Use `make help` for the full command list. Without an interactive terminal,
+`make` and `make menu` also print that list.
+
+Interactive commands hide routine build steps and unchanged or skipped Ansible
+tasks. You still see changes, reports, prompts and errors. For the full build log
+and standard Ansible output, run `make vpn-check WG_VERBOSE=1` or start the
+whole menu with `make menu WG_VERBOSE=1`.
+
+To turn off color, run `make menu WG_PLAIN=1` or set `export NO_COLOR=1`
+in your shell. You can combine plain text and detailed output with
+`make vpn-check WG_PLAIN=1 WG_VERBOSE=1`. Redirected output stays plain.
+
+The menu shows how long each action took. During a long check such as
+`make vpn-check`, the terminal reports elapsed time every 30 seconds.
+If a step fails, read the command's error above Make's final status.
+In the installation wizard, fix the problem and press `r` to retry just
+that step. Previous changes stay in place.
 
 Run these **on your computer, in the project directory**:
 
 | Task | Command |
 | --- | --- |
 | Check SSH and administrator access | `make check-ssh` |
+| Inspect IPv6 sockets and GRUB boot policy | `make server-ipv6-status` |
+| Disable kernel IPv6 on the next boot | `make server-ipv6-disable` |
+| Remove the managed IPv6 boot option | `make server-ipv6-restore` |
 | List devices | `make vpn-client-list` |
 | Export a mobile QR image | `CLIENT_NAME=phone make vpn-client-qrcode` |
 | Revoke a device | `CLIENT_NAME=phone make vpn-client-remove` |
 | VPN status | `make vpn-server-status` |
-| Check forwarding, routing, firewall/NAT and DNS after reboot/upgrade | `make vpn-check` |
+| Summarize VPN health, warnings and next steps | `make vpn-check` |
 | Follow logs; exit with Ctrl+C | `make vpn-monitor` |
 | Configure VPN-only HTTPS administration | `make dnsfilter-admin-setup` |
-| Enable automatic HTTPS renewal via INWX | `make dnsfilter-renewal-setup` |
+| Set up HTTPS renewal on your computer via INWX | `make dnsfilter-renewal-setup` |
 | Check for renewal now or disable automation | `make dnsfilter-renew` or `make dnsfilter-renewal-disable` |
 | Refresh or roll back the encrypted DNS list | `make dnsfilter-update-resolvers` or `make dnsfilter-rollback-resolvers` |
 | Save encrypted gateway state off the VPS | `make server-backup` |
 | Authenticate and inspect a backup offline | `make server-backup-verify` |
 | Recover on a fresh gateway | `make server-restore` |
+| Test menus and scripted commands offline | `make cli-test` |
 | Rehearse interrupted recovery on local fixtures | `make recovery-test` |
 | Compare installed DNS with the project pin | `make dnsfilter-check-update` |
 | Upgrade only the DNS filter | `make dnsfilter-upgrade` |
@@ -394,10 +480,33 @@ Run these **on your computer, in the project directory**:
 | DNS filter health, settings and counters | `make dnsfilter-status` |
 | Latest 100 DNS filter log entries | `make dnsfilter-logs` |
 | Follow DNS filter logs; exit with Ctrl+C | `make dnsfilter-monitor` |
-| Troubleshoot | `make vpn-debug` |
+| Show full VPN diagnostics, routes and firewall tables | `make vpn-debug` |
 | Check automatic updates | `make check-auto-upgrades` |
 | Audit Python dependencies | `make audit` |
+| Scan the selected server and running Podman images | `make server-security-scan` |
+| Scan installed server packages only | `make server-osv-scan` |
+| Scan images used by running Podman containers only | `make podman-osv-scan` |
+| Review saved security reports locally | `make security-reports` |
+| Review critical findings and Ubuntu advisory links offline | `make security-critical` |
 | Scan Python locks and built containers with OSV | `make osv-scan` |
+
+For destructive changes, read the warning and type the exact phrase shown.
+For example, `dnsfilter-rollback/vpn` restores the previous DNS image on
+`vpn` and replaces the database with its snapshot in full mode. Enter cancels.
+Scripts can authorize a specific action using
+[`WG_CONFIRM`](docs/OPERATIONS.md#confirming-destructive-changes).
+
+To preview the selected server and device before revocation, use
+`CLIENT_NAME=phone ./scripts/container vpn-client-remove --limit vpn --check`.
+The preview leaves peers unchanged. The gateway checks eligibility during removal.
+
+To remove a client, confirm the exact server and device shown in the prompt,
+for example `vpn/phone`. Press Enter to cancel. Reassign or disable dashboard
+administration before removing that device. See [revoking a client](docs/OPERATIONS.md#remove-a-client).
+
+`make vpn-server-status` fails if it cannot read the WireGuard interface.
+`make dnsfilter-status` prints its report and fails if the service is unhealthy.
+Use `make vpn-check` to test routing and firewall rules.
 
 Run `make server-backup` after enrollment, revocation and major policy changes.
 Keep a copy of the encrypted `backups/*.wgbackup` file off the workstation and
@@ -408,11 +517,13 @@ the same replacement with the same archive. The gateway records the unfinished
 step and preserves files it already installed.
 
 If clients lose Internet access after a kernel upgrade or reboot, run
-`make vpn-check` with a client connected and generating traffic. It checks every
-inventory server without changing configuration or restarting services, prints
-`PASS`/`FAIL`/`WARN` findings and next steps, and exits unsuccessfully if a required
-check fails. `vpn-debug` runs the same checks. See
-[diagnostic details](docs/OPERATIONS.md#checking-internet-access-after-an-upgrade).
+`make vpn-check` with a client connected and generating traffic. The summary
+shows totals, key checks and every warning and failure for the selected server.
+Redirected output stays concise and plain. Run `make vpn-debug` or
+`make vpn-check WG_VERBOSE=1` for the full diagnostic report. Both modes run
+the same read-only checks and return a nonzero exit code if a required check
+fails. See [diagnostic details](docs/OPERATIONS.md#checking-internet-access-after-an-upgrade).
+
 Existing servers need one setup run with the updated project to install automatic
 WAN detection: `DNSFILTER=yes make vpn-server-setup` if using the DNS filter.
 This also runs package updates. An interface settings change can briefly restart the VPN. Audit and migrate legacy peers first.
@@ -429,11 +540,20 @@ For the **HTTPS admin dashboard**, point a DNS hostname to the VPN gateway and
 enroll your administrator device. Run `make dnsfilter-admin-setup` from an
 interactive terminal. Pick the device’s tunnel IP, choose an existing certificate
 or complete a Certbot DNS challenge, and set a password. Manual DNS challenges
-require manual renewal. For a zone managed by INWX, run
-`make dnsfilter-renewal-setup` after HTTPS works. The gateway will need DNS API
-credentials. See [Enable HTTPS administration](docs/OPERATIONS.md#enable-https-administration)
-for certificate paths, renewal and revocation. Administration includes per-device
-policies, scheduled rules, diagnostics and exception requests.
+require manual renewal. Administration includes per-device policies, scheduled
+rules, diagnostics and exception requests. See [Enable HTTPS administration](docs/OPERATIONS.md#enable-https-administration)
+for certificate paths and revocation.
+
+**Renew from your computer with INWX.** Once HTTPS works, run
+`WG_SERVER=vpn make dnsfilter-renewal-setup`. Confirm the dashboard hostname
+and enter your INWX credentials in the local prompts. Setup requests a certificate
+and offers a twice-daily systemd user timer on Linux. An updated certificate
+briefly restarts DNS. Your computer keeps the INWX credentials and ACME account
+under `.container/renewal/vpn/`. Only the dashboard certificate chain and its
+private key go to the gateway. Keep the computer available with an unlocked SSH
+agent. Run `WG_SERVER=vpn make dnsfilter-renew` to check now. See
+[controller renewal](docs/OPERATIONS.md#automatic-renewal-with-inwx) for storage,
+scheduling and migration from the old gateway timer.
 
 | Setup choice | Command |
 | --- | --- |
@@ -513,8 +633,38 @@ On v1.0.0, `admitted_requests_total` counts accepted questions and
 An NXDOMAIN response alone does not establish a block. Counters cover all clients.
 
 `make dnsfilter-monitor` follows service events. `make dnsfilter-logs` shows recent
-history. Both read the first inventory server. v1.0.0 omits the old per-client
+history. Both read the selected server. v1.0.0 omits the old per-client
 block messages. Older journal entries can still contain domains and client IPs.
+
+### Server security scans
+
+Choose **Maintenance → Security scans** or run `WG_SERVER=vpn make server-security-scan`.
+The controller checks installed distribution packages, including kernel packages,
+and each distinct image used by running Podman containers. It downloads public OSV
+databases and matches packages locally. Allow several minutes and enough local space
+for the database cache, temporary image archives and reports.
+
+The security overview highlights available updates, critical groups on
+running and inactive kernels, affected containers, changes since the last
+scan and reboot status. Run `make security-critical` to see the latest critical
+groups with Ubuntu advisory links. Add `WG_SERVER=vpn` to select a saved
+server or `WG_VERBOSE=1` for all matching versions and IDs. This view uses
+Ubuntu priority when available and OSV severity otherwise.
+
+The detailed report shows Ubuntu priority
+alongside OSV severity and checks published fixes against cached APT security
+updates. Ubuntu remediation details come from Canonical’s bulk OpenVEX feed.
+The first scan after a feed change can take a few extra minutes. Check the
+APT index date before acting. Scans leave package lists unchanged.
+
+New and resolved package/advisory pairs are relative to the previous complete
+scan of the same server and scope. Resolved means the scanner no longer reports
+the pair. Use `make security-reports` offline or add `WG_VERBOSE=1` for all
+saved findings. Interactive Make and menu scans warn on findings and succeed.
+For scripting, `./scripts/container server-security-scan` returns 0 when clean,
+1 for findings and 2 for an incomplete scan.
+Scans never install updates or restart services. See
+[scope, privacy and exit status](docs/OPERATIONS.md#server-security-scans).
 
 ### Dependency maintenance
 

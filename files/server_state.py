@@ -43,14 +43,19 @@ def snapshot(source, target):
     if source.is_symlink() or not source.is_file() or any(p.is_symlink() for p in sidecars):
         raise ValueError("Unsafe database")
     options = "?mode=ro" if any(p.exists() for p in sidecars) else "?mode=ro&immutable=1"
-    with closing(sqlite3.connect(source.as_uri() + options, uri=True)) as live, \
-            closing(sqlite3.connect(target)) as saved:
-        live.execute("PRAGMA trusted_schema=OFF")
-        saved.execute("PRAGMA trusted_schema=OFF")
-        live.backup(saved, pages=512)
-        saved.execute("PRAGMA journal_mode=DELETE")
-        if saved.execute("PRAGMA quick_check").fetchone() != ("ok",):
-            raise ValueError("Invalid SQLite snapshot")
+    # SQLite's normal creation mode depends on the caller's umask. dnsfilter
+    # requires 0600. Publish the private file only after SQLite closes it.
+    with tempfile.NamedTemporaryFile(dir=target.parent) as tmp:
+        os.fchmod(tmp.fileno(), 0o600)
+        with closing(sqlite3.connect(source.as_uri() + options, uri=True)) as live, \
+                closing(sqlite3.connect(tmp.name)) as saved:
+            live.execute("PRAGMA trusted_schema=OFF")
+            saved.execute("PRAGMA trusted_schema=OFF")
+            live.backup(saved, pages=512)
+            saved.execute("PRAGMA journal_mode=DELETE")
+            if saved.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise ValueError("Invalid SQLite snapshot")
+        os.link(tmp.name, target)
 
 
 def lock(stack, path):

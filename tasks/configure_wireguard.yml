@@ -25,7 +25,9 @@
     name: "{{ item.key }}"
     value: "{{ item.value }}"
     state: present
-    reload: yes
+    sysctl_set: true
+    reload: false
+  when: item.key == 'net.ipv4.ip_forward' or wireguard_ipv6_sysctl.stat.exists
   loop:
     - { key: 'net.ipv4.ip_forward', value: 1 }
     - { key: 'net.ipv6.conf.all.forwarding', value: 1 }
@@ -34,6 +36,7 @@
   template:
     src: templates/unattended-upgrades.j2
     dest: /etc/apt/apt.conf.d/50unattended-upgrades
+    force: "{{ not wireguard_previously_configured or wireguard_restore_updates is defined }}"
     mode: '0644'
   notify:
     - Restart unattended-upgrades
@@ -43,6 +46,7 @@
     periodic: "{{ '1' if wireguard_restore_updates | default(true) else '0' }}"
   copy:
     dest: /etc/apt/apt.conf.d/20auto-upgrades
+    force: "{{ not wireguard_previously_configured or wireguard_restore_updates is defined }}"
     content: |
       APT::Periodic::Update-Package-Lists "{{ periodic }}";
       APT::Periodic::Download-Upgradeable-Packages "{{ periodic }}";

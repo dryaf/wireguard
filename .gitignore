@@ -56,6 +56,16 @@ authorized_keys*
 *.pfx
 /.aws/
 
+# Local ACME accounts, DNS provider credentials and dashboard state.
+.lego/
+renewal/lego/
+inwx.json
+admin.hash
+admin.crt
+dnsfilter.db-*
+dnsfilter.db
+renewal/pending
+
 # Private runtime state, diagnostics and editor backups.
 /.container/
 /.ansible/

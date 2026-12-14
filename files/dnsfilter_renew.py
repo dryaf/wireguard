@@ -1,8 +1,9 @@
 #!/usr/bin/python3
-"""INWX DNS-01 issuance and transactional deployment on the gateway."""
+"""Transactional dashboard certificate deployment and legacy gateway renewal."""
 
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,6 @@ import tempfile
 import time
 import urllib.request
 
-import yaml
 
 BASE = Path("/etc/wireguard-dnsfilter")
 STATE = BASE / "renewal"
@@ -32,6 +32,7 @@ def run(*args, **kwargs):
 
 
 def hostname():
+    import yaml
     admin = yaml.safe_load((BASE / "config.yml").read_text()).get("dashboard", {}).get("admin", {})
     if not admin.get("enabled"):
         return None
@@ -123,39 +124,68 @@ def deployment_lock():
         LOCK.rmdir()
 
 
+def certificate_hash():
+    return hashlib.sha256((ADMIN / "admin.crt").read_bytes()).hexdigest()
+
+
+def controller_deploy():
+    # The controller validates the dashboard origin in this exact configuration.
+    # No provider settings or ACME account data belong in the transfer.
+    data = sys.stdin.buffer.read(65537)
+    if len(data) > 65536:
+        raise ValueError("Certificate transfer too large")
+    request = json.loads(data)
+    if set(request) != {"hostname", "config_hash", "previous", "chain", "key"}:
+        raise ValueError("Unexpected deployment fields")
+    with deployment_lock(), tempfile.TemporaryDirectory(dir=STATE) as tmp:
+        if ((STATE / "inwx.json").exists() or certificate_hash() != request["previous"]
+                or hashlib.sha256((BASE / "config.yml").read_bytes()).hexdigest() != request["config_hash"]):
+            raise ValueError("Gateway settings changed")
+        cert, key = Path(tmp) / "chain.pem", Path(tmp) / "key.pem"
+        cert.write_text(request["chain"])
+        key.write_text(request["key"])
+        changed = deploy(request["hostname"], cert, key)
+        print("installed" if changed else "current")
+
+
 def main(action):
     os.umask(0o077)
     if STATE.is_symlink():
         raise ValueError("Unsafe renewal directory")
+    if action == "controller-info":
+        if (STATE / "inwx.json").exists():
+            sys.exit("Gateway renewal configured. Disable it before enabling controller renewal.")
+        if not (ADMIN / "admin.crt").is_file():
+            sys.exit("Enable HTTPS administration first with make dnsfilter-admin-setup.")
+        with deployment_lock():
+            print(json.dumps({"config": (BASE / "config.yml").read_bytes().decode(),
+                              "previous": certificate_hash()}))
+        return
     STATE.mkdir(mode=0o700, exist_ok=True)
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action == "controller-deploy":
+            return controller_deploy()
         credentials = STATE / "inwx.json"
         if action == "disable":
             run("systemctl", "disable", "--now", TIMER)
             credentials.unlink(missing_ok=True)
             return
-        if action == "setup":
-            settings = json.load(sys.stdin)
-        else:
-            settings = json.loads(credentials.read_text())
+        if action != "renew":
+            raise ValueError("Unknown action")
+        # Only for gateways restored from backups with legacy automation.
+        settings = json.loads(credentials.read_text())
         domain = hostname()
-        if not domain and action == "renew":
+        if not domain:
             print("Administration disabled, skipping renewal")
             return
-        if not domain or domain != settings["hostname"]:
+        if domain != settings["hostname"]:
             raise ValueError("Run setup again for the active hostname")
         cert, key = issue(settings)
         with deployment_lock():
             if domain != hostname():
                 raise ValueError("Administrator hostname changed during issuance")
             changed = deploy(domain, cert, key)
-            if action == "setup":
-                with tempfile.NamedTemporaryFile(dir=STATE, mode="w", delete=False) as f:
-                    json.dump(settings, f)
-                os.replace(f.name, credentials)
-        if action == "setup":
-            run("systemctl", "enable", "--now", TIMER)
         print("Installed renewed certificate" if changed else "Installed certificate is current")
 
 
@@ -163,4 +193,6 @@ if __name__ == "__main__":
     try:
         main(sys.argv[1])
     except Exception as error:
+        if sys.argv[1].startswith("controller-"):
+            sys.exit("Certificate deployment failed. Check dashboard configuration, TLS, DNS health and pending recovery.")
         sys.exit(f"Certificate operation failed ({type(error).__name__}). Check INWX access, TLS and DNS service health, and pending recovery files.")

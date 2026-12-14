@@ -15,6 +15,13 @@
           - dnsfilter_action != 'update' or dnsfilter_category | default('') in ['ads', 'porn', 'malware']
           - dnsfilter_action != 'update' or dnsfilter_value | default(none) is boolean
 
+    - name: Confirm dnsfilter-rollback before applying changes
+      ansible.builtin.include_tasks: tasks/confirm_operation.yml
+      vars:
+        confirmation_action: dnsfilter-rollback
+        confirmation_effect: "Restore the previous DNS image. In full mode the matching SQLite snapshot replaces newer database changes."
+      when: dnsfilter_action == 'rollback'
+
     - name: Validate the single-host guided setup request
       ansible.builtin.assert:
         that:

@@ -180,6 +180,15 @@ class ManagerFixture(unittest.TestCase):
 
 
 class RemovalTests(ManagerFixture):
+    def test_dns_administrator_must_be_reassigned_before_revocation(self):
+        before = self.manager.server_config()
+        with self.assertRaisesRegex(OperationError, "dnsfilter-admin-setup"):
+            self.manager.remove("alice", "10.99.0.2/32")
+        self.assertEqual(self.manager.server_config(), before)
+        self.assertFalse((self.directory / ".remove-alice.json").exists())
+        self.assertIn(self.client_key, self.system.live)
+        self.assertTrue(self.manager.remove("alice", "10.99.0.3/32")["changed"])
+
     def test_dnsfilter_addresses_do_not_pass_to_a_new_peer(self):
         with patch.object(Path, "is_dir", return_value=True):
             self.manager.remove("alice")
@@ -457,6 +466,16 @@ class AdditionTests(ManagerFixture):
         self.assertEqual((self.directory / "wg0.conf").read_text(), before)
         self.assertEqual(self.system.generated_keys, 0)
 
+    def test_keep_only_reuses_an_enrolled_mode_without_rotating_keys(self):
+        template = self.client_template()
+        before = (self.directory / "alice.conf").read_bytes()
+        self.assertEqual(self.manager.add("alice", template, "keep")["mode"], "psk")
+        self.assertEqual((self.directory / "alice.conf").read_bytes(), before)
+        with self.assertRaisesRegex(OperationError, "explicitly"):
+            self.manager.add("newphone", template, "keep")
+        self.assertEqual(self.system.generated_keys, 0)
+        self.assertFalse((self.directory / "newphone.conf").exists())
+
     def test_existing_profile_can_be_exported_repeatedly(self):
         original = (self.directory / "alice.conf").read_text()
         self.manager.add("alice", self.client_template(), "psk")
@@ -587,6 +606,8 @@ class ProtectionTests(ManagerFixture):
             with zipfile.ZipFile(self.directory / f"{name}.zip") as archive:
                 self.assertEqual(archive.read("rosenpass/client.toml"), original["client.toml"])
             self.assertFalse(self.manager.add(name, template, "rosenpass")["changed"])
+            self.assertEqual(self.manager.add(name, template, "keep")["mode"], "rosenpass")
+            self.assertEqual(self.manager.live_psks()[key], negotiated)
             config.unlink()
             atomic_write(profile, profile.read_text().replace("rule del", "rule add"))
             with self.assertRaisesRegex(OperationError, "matching Rosenpass routes"):

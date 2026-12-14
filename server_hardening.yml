@@ -5,6 +5,13 @@
   # --- PRE-TASKS: Prepare System ---
   pre_tasks:
     - ansible.builtin.import_tasks: tasks/validate_restore_target.yml
+    - name: Confirm server-hardening before applying changes
+      ansible.builtin.include_tasks: tasks/confirm_operation.yml
+      vars:
+        confirmation_action: server-hardening
+        confirmation_effect: "Restrict SSH to the inventory user, replace firewall settings and remove saved iptables rules. Keep the provider console open."
+
+    - ansible.builtin.import_tasks: tasks/load_wireguard_settings.yml
     - name: Validate platform and ports before applying hardening roles
       ansible.builtin.assert:
         that:
@@ -29,9 +36,13 @@
     - devsec.hardening
   roles:
     - role: devsec.hardening.os_hardening
+      vars:
+        sysctl_unsupported_entries: >-
+          {{ [] if wireguard_ipv6_sysctl.stat.exists else
+             (sysctl_config | combine(sysctl_custom_config | default({})) | combine(sysctl_overwrite))
+             | list | select('match', '^net[.]ipv6[.]') | list }}
 
   vars:
-    wireguard_port: 51820
     ssh_port: "{{ ansible_port | default(22) }}"
     sysctl_overwrite:
       net.ipv4.ip_forward: 1
@@ -124,15 +135,18 @@
         name: net.ipv4.ip_forward
         value: '1'
         state: present
-        reload: yes
+        sysctl_set: true
+        reload: false
         sysctl_file: /etc/sysctl.d/99-vpn-forwarding.conf
 
     - name: Force Enable IP Forwarding (IPv6)
+      when: wireguard_ipv6_sysctl.stat.exists
       sysctl:
         name: net.ipv6.conf.all.forwarding
         value: '1'
         state: present
-        reload: yes
+        sysctl_set: true
+        reload: false
         sysctl_file: /etc/sysctl.d/99-vpn-forwarding.conf
 
     - name: Apply shared VPN firewall policy

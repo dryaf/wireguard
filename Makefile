@@ -1,6 +1,8 @@
-.DEFAULT_GOAL := help
-controller_commands := build init trust-host check-ssh clean_known_hosts
-server_commands := server-hardening server-backup server-backup-verify server-restore \
+.DEFAULT_GOAL := menu
+controller_commands := build init server-list trust-host check-ssh clean_known_hosts
+server_commands := server-security-scan server-osv-scan podman-osv-scan security-reports security-critical \
+    server-ipv6-status server-ipv6-disable server-ipv6-restore \
+    server-hardening server-backup server-backup-verify server-restore \
     check-auto-upgrades enable-auto-upgrades disable-auto-upgrades
 vpn_commands := vpn-server-setup vpn-server-status vpn-firewall-setup vpn-check vpn-debug vpn-monitor \
     vpn-client-add vpn-client-qrcode vpn-client-remove vpn-client-list
@@ -12,31 +14,41 @@ dns_commands := dnsfilter-admin-setup dnsfilter-check-update dnsfilter-upgrade d
 development_commands := test dnsfilter-test integration-test firewall-test syntax-check deps-lock deps-check audit osv-scan
 container_commands := $(controller_commands) $(server_commands) $(vpn_commands) $(dns_commands) $(development_commands)
 
-.PHONY: $(container_commands) recovery-test help
+.PHONY: $(container_commands) cli-test recovery-test menu setup help
+
+menu: ## Open the interactive menu (show help without a terminal)
+	@bash ./scripts/menu
+
+setup: ## Run the guided server installation in an interactive terminal
+	@bash ./scripts/menu setup
 
 build: ## Build the pinned controller image
 init: ## Initialize inventory.ini
+server-list: ## List inventory aliases and SSH endpoints offline
 trust-host: ## Verify server fingerprints and save SSH host keys
 check-ssh: ## Verify key-only SSH and administrator access using the patched container client
-clean_known_hosts: ## Remove inventory servers from the project's known_hosts
-vpn-server-setup: ## Set up the WireGuard server
+clean_known_hosts: ## Remove the selected server from the project's known_hosts
+vpn-server-setup: ## Set up WireGuard (Enter keeps the managed DNS route)
 vpn-server-status: ## Get the VPN server status
 vpn-firewall-setup: ## Configure the WireGuard firewall
+server-ipv6-status: ## Check running kernel IPv6 support and GRUB settings
+server-ipv6-disable: ## Disable kernel IPv6 at the next boot (GRUB, IPv4 SSH required)
+server-ipv6-restore: ## Remove the managed IPv6 boot option for the next boot
 server-hardening: ## Apply the pinned devsec.hardening roles
 vpn-client-add: ## Add or re-export a client
 vpn-client-qrcode: ## Export a client's private mobile QR image
-vpn-client-remove: ## Remove a client
+vpn-client-remove: ## Confirm and revoke one client on the selected server
 vpn-client-list: ## List clients
-vpn-check: ## Check server forwarding, WireGuard, routes, firewall/NAT and DNS without changes
-vpn-debug: ## Alias for vpn-check
-vpn-monitor: ## Monitor the first server's WireGuard and DNS logs
+vpn-check: ## Summarize VPN health, warnings and next steps
+vpn-debug: ## Show full VPN diagnostics, routes, firewall rules and counters
+vpn-monitor: ## Monitor the selected server's WireGuard and DNS logs
 dnsfilter-admin-setup: ## Configure HTTPS administration for one enrolled VPN peer
 dnsfilter-check-update: ## Compare installed DNS with the reviewed project pin (read only)
 dnsfilter-upgrade: ## Upgrade only DNS, preserving policy and verifying recovery
 dnsfilter-rollback: ## Restore the previous DNS image and matching SQLite snapshot, keeping YAML flags
-dnsfilter-status: ## Show DNS service health, filtering policy and counters
-dnsfilter-logs: ## Show the first server's latest 100 DNS filter log entries
-dnsfilter-monitor: ## Follow the first server's DNS filter logs (Ctrl-C stops)
+dnsfilter-status: ## Show DNS policy and counters, failing if the service is unhealthy
+dnsfilter-logs: ## Show the selected server's latest 100 DNS filter log entries
+dnsfilter-monitor: ## Follow the selected server's DNS filter logs (Ctrl-C stops)
 dnsfilter-enable-ads: ## Enable ad filtering for all VPN clients
 dnsfilter-disable-ads: ## Disable the additional ad filter
 dnsfilter-enable-porn: ## Enable adult-content filtering for all VPN clients
@@ -47,6 +59,10 @@ check-auto-upgrades: ## Check unattended-upgrades on the servers
 enable-auto-upgrades: ## Enable daily server auto-updates
 disable-auto-upgrades: ## Disable server auto-updates
 test: ## Run regression tests in a container without network or credentials
+cli-test: ## Test interactive and scripted CLI workflows offline
+	@./scripts/container test -k 'test_cli_*' -k 'test_menu.*' -k 'test_progress.*' -k 'test_compact.*' \
+	    -k 'test_container.Container*' -k 'test_container.SSHPreflightTests.*' -k 'test_wireguard.ClientNameTests.*'
+
 recovery-test: ## Rehearse interrupted backup and restore on disposable local gateways
 	@./scripts/container test -p 'test_server_recovery.py'
 
@@ -57,19 +73,26 @@ syntax-check: ## Check all playbooks in a container without contacting servers
 deps-lock: ## Resolve pinned inputs and regenerate all dependency hashes
 deps-check: ## Check dependency lock consistency and installed Python packages
 audit: ## Check all locked Python dependencies for known vulnerabilities
+server-security-scan: ## Check server packages and running Podman images with OSV
+server-osv-scan: ## Check installed server packages with OSV
+podman-osv-scan: ## Check images used by running Podman containers with OSV
+security-reports: ## Show saved security reports offline
+security-critical: ## Review critical findings in the latest saved reports offline
 osv-scan: ## Scan Python locks and controller/dev/DNS images with pinned OSV; keep JSON reports
 
 dnsfilter-update-resolvers: ## Install or refresh encrypted DNS hostname protection (full mode)
 dnsfilter-rollback-resolvers: ## Revert the encrypted DNS list to its previous revision
-dnsfilter-renewal-setup: ## Enable automatic HTTPS renewal via INWX DNS-01
-dnsfilter-renew: ## Check the automatic certificate and renew when due
-dnsfilter-renewal-disable: ## Stop automatic renewal and remove stored INWX credentials
+dnsfilter-renewal-setup: ## Configure INWX HTTPS renewal on this computer
+dnsfilter-renew: ## Check and renew HTTPS from this computer
+dnsfilter-renewal-disable: ## Disable renewal and remove saved INWX credentials
 server-backup: ## Save and verify encrypted VPN server state
 server-backup-verify: ## Verify an encrypted backup offline
 server-restore: ## Restore a verified backup to a fresh gateway or resume an interrupted restore
+
+server-security-scan server-osv-scan podman-osv-scan: private export WG_SCAN_MAKE := 1
 
 $(container_commands):
 	@./scripts/container $@
 
 help: ## Show available commands (no container required)
-	@awk 'BEGIN {FS = ":.*## "; print "Usage: make COMMAND\n"} /^[a-zA-Z_-]+:.*## / {printf "  %-28s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@bash ./scripts/menu help $(MAKEFILE_LIST)

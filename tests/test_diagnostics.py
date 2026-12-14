@@ -58,11 +58,20 @@ class DiagnosticsTests(unittest.TestCase):
             return 0, f"DO_NOT_PRINT_PEER_KEY\t{int(time.time())}", ""
         return 0, "", ""
 
-    def check(self):
+    def check(self, summary=False):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            code = diagnostics.Diagnostics(root=self.root, runner=self.runner).check()
+            code = diagnostics.Diagnostics(root=self.root, runner=self.runner, summary=summary).check()
         return code, output.getvalue()
+
+    def test_kernel_ipv6_disable_is_not_a_forwarding_failure(self):
+        flag = self.root / "sys/module/ipv6/parameters/disable"
+        flag.parent.mkdir(parents=True)
+        flag.write_text("1")
+        code, report = self.check()
+        self.assertEqual(code, 0)
+        self.assertIn("IPv6: Disabled by the kernel boot option", report)
+        self.assertNotIn(["sysctl", "net.ipv6.conf.all.forwarding"], self.commands)
 
     def test_healthy_managed_server_omits_keys_and_checks_both_dns_transports(self):
         code, report = self.check()
@@ -77,6 +86,44 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("dump", [value for command in self.commands for value in command])
         self.assertFalse(any(value in {"-A", "-D", "-I", "-F", "--flush", "restart", "start", "enable", "-w="}
                              for command in self.commands for value in command))
+
+    def test_summary_uses_the_same_checks_and_omits_raw_tables(self):
+        self.overrides[("nft", "list", "ruleset")] = (0, "table inet example {\n[FAIL] injected\n}" * 300, "")
+        self.overrides[("wg", "show", "wg0", "latest-handshakes")] = (0, "PEER\t0\nOTHER\t0", "")
+        code, full = self.check()
+        commands = self.commands.copy()
+        self.commands.clear()
+        short_code, brief = self.check(summary=True)
+        self.assertEqual(self.commands, commands)
+        self.assertEqual(short_code, code)
+        self.assertEqual(short_code, 0)
+        self.assertIn(f"{full.count('[PASS]')} passed · 2 warnings · 0 failed", brief)
+        self.assertIn("[WARN] Firewall reachability", brief)
+        self.assertIn("[WARN] Client handshakes: 0/2", brief)
+        self.assertIn("Send traffic", brief)
+        self.assertIn("[PASS] DNS redirect (udp)", brief)
+        self.assertIn("[PASS] DNS redirect (tcp)", brief)
+        self.assertNotIn("DNS filter local health", brief)
+        self.assertNotIn("table inet", brief)
+        self.assertNotIn("injected", brief)
+        self.assertNotIn("DO_NOT_PRINT", brief)
+        self.assertIn("table inet", full)
+        self.assertLess(len(brief.splitlines()), 16)
+
+    def test_summary_keeps_failures_hints_and_later_findings(self):
+        self.overrides[("sysctl", "-n", "net.ipv4.ip_forward")] = (0, "0", "")
+        self.overrides[("systemctl", "is-active", "wg-quick@wg0")] = (3, "failed", "")
+        self.overrides[("wg", "show", "wg0", "latest-handshakes")] = (1, "", "error")
+        self.overrides[("nft", "list", "ruleset")] = (1, "", "permission denied\n" + "raw rule\n" * 100)
+        code, brief = self.check(summary=True)
+        self.assertEqual(code, 1)
+        self.assertIn("3 warnings · 2 failed", brief)
+        self.assertIn("[FAIL] WireGuard service: failed", brief)
+        self.assertIn("[FAIL] IPv4 forwarding: 0\n  Next: Restore", brief)
+        self.assertIn("Unable to read WireGuard handshake status", brief)
+        self.assertIn("permission denied", brief)
+        self.assertNotIn("raw rule", brief)
+        self.assertNotIn("0/0", brief)
 
     def test_interface_forwarding_can_be_disabled_while_global_forwarding_is_enabled(self):
         self.overrides[("sysctl", "-n", "net.ipv4.conf.wg0.forwarding")] = (0, "0", "")

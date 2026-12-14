@@ -56,6 +56,11 @@ class ClientNameTests(unittest.TestCase):
             )
             stub.chmod(0o700)
             (bindir / "ansible").symlink_to(stub)
+            inventory = bindir / "ansible-inventory"
+            inventory.write_text("""#!/bin/sh
+echo '{"servers":{"hosts":["vpn","other"]}}'
+""")
+            inventory.chmod(0o700)
             environment = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"])
             environment.pop("CLIENT_NAME", None)
             names = ("alice", "alice ansible_connection=local", "alice;echo INJECTED", "  alice  ")
@@ -64,13 +69,15 @@ class ClientNameTests(unittest.TestCase):
                     with self.subTest(operation=operation, name=name):
                         result = subprocess.run(
                             [sys.executable, str(ROOT / "scripts/container_cli.py"), f"vpn-client-{operation}"],
-                            cwd=ROOT, input=name + "\n", env=environment,
+                            cwd=ROOT, input=name + "\n",
+                            env=dict(environment, WG_SERVER="vpn", WG_CONFIRM_REMOVE="vpn/" + name),
                             text=True, capture_output=True, check=True,
                         )
                         received = json.loads(result.stdout.removeprefix("Client name: "))
                         self.assertEqual(received["name"], name)
                         self.assertEqual(received["args"], [
                             "-i", "/run/wireguard/inventory.ini", f"wireguard_client_{operation}.yml",
+                            "--limit", "vpn",
                         ])
 
 

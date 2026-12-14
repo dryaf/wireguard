@@ -117,7 +117,7 @@ def run_tests(root, verified_archive):
 
         # The account has no usable password. It and every key exist only in the
         # isolated fixture, which has no external network or host mounts.
-        run("useradd", "--no-create-home", "--shell", "/bin/sh", "--password", "invalid-fixture-hash", "wg-ssh-test")
+        run("useradd", "--create-home", "--shell", "/bin/sh", "--password", "invalid-fixture-hash", "wg-ssh-test")
         for name in ("host", "client"):
             run("ssh-keygen", "-q", "-t", "rsa", "-N", "", "-f", str(directory / name))
         (directory / "authorized_keys").write_text((directory / "client.pub").read_text())

@@ -4,6 +4,12 @@
   become: true
   gather_facts: true
   tasks:
+    - name: Confirm revoke-insecure before applying changes
+      ansible.builtin.include_tasks: tasks/confirm_operation.yml
+      vars:
+        confirmation_action: revoke-insecure
+        confirmation_effect: "Disconnect all peers with missing or invalid PSKs and remove their server entries. Preview with --check first."
+
     # Stage the current reader even on legacy servers. Check mode never installs
     # helpers or writes to the managed configuration, keys, services or interface.
     - name: Allocate temporary space for the audit helper

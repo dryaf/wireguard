@@ -40,7 +40,8 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 marker = root / "mutated"
-                variables = dict(setup["vars"], ansible_connection="local", ansible_python_interpreter=sys.executable,
+                variables = dict(wireguard_address="10.99.0.1/24", wireguard_port=51820, wireguard_mtu=1280,
+                                 dns_server="1.1.1.1", ansible_connection="local", ansible_python_interpreter=sys.executable,
                                  ansible_facts={"distribution": "Debian", "service_mgr": "systemd", "default_ipv4": {"interface": "eth0"}})
                 variables[key] = value
                 first_task = dict(setup["tasks"][0])

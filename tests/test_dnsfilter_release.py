@@ -28,6 +28,7 @@ REV = "ce31607b692053742745d29cb282612fbd72ab7b"
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(container_cli, "servers", return_value=[("vpn", "192.0.2.1", 22, {"ansible_user": "root"})]))
         self.addCleanup(os.umask, os.umask(0o077))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -56,6 +57,8 @@ class ReleaseTests(unittest.TestCase):
         self.failure = ""
         self.restarts = []
         self.runtime = {}
+        self.drop_ins = ""
+        self.reload_needed = "no"
 
     def enable(self, mock):
         self.addCleanup(mock.stop)
@@ -65,7 +68,7 @@ class ReleaseTests(unittest.TestCase):
         self.events.append(args)
         cmd = args[:2]
         if cmd == ("systemctl", "show"):
-            return f"FragmentPath={dns.UNIT}\nDropInPaths=\nNeedDaemonReload=no\nActiveState=active\nSubState=running"
+            return f"FragmentPath={dns.UNIT}\nDropInPaths={self.drop_ins}\nNeedDaemonReload={self.reload_needed}\nActiveState=active\nSubState=running"
         if args[:3] == ("podman", "image", "exists"):
             raise RuntimeError("simulate pruned image")
         if cmd == ("podman", "image"):
@@ -170,6 +173,59 @@ class ReleaseTests(unittest.TestCase):
         self.template = templates().get_template("wireguard-dnsfilter.service.j2").render(
             dnsfilter_image_id="IMAGE_ID", dnsfilter_runtime_settings=self.runtime)
         dns.UNIT.write_text(self.template.replace("IMAGE_ID", OLD))
+
+    def dashboard_override(self):
+        path = self.root / "unit.d/dashboard.conf"
+        path.parent.mkdir(mode=0o750)
+        path.write_bytes(b"[Unit]\nRequires=wg-quick@wg0.service\nAfter=wg-quick@wg0.service\n")
+        path.chmod(0o640)
+        self.drop_ins = str(path)
+        return path
+
+    def test_full_service_preserves_dashboard_dependency_through_upgrade_and_rollback(self):
+        self.use_full_service()
+        path = self.dashboard_override()
+        original = path.read_bytes()
+        self.assertFalse(self.command("check-update")["changed"])
+        self.assertTrue(self.command()["changed"])
+        self.assertFalse(self.command()["changed"])
+        self.assertTrue(self.command("rollback")["changed"])
+        self.assertEqual(self.restarts, [NEW, OLD])
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_reject_untrusted_or_changed_dashboard_overrides_before_activation(self):
+        path = self.dashboard_override()
+        with self.assertRaisesRegex(RuntimeError, "Unexpected systemd drop-in"):
+            self.command("check-update")
+        self.use_full_service()
+        for paths in (f"{path} /etc/another.conf", "/run/systemd/system/unit.d/dashboard.conf"):
+            self.drop_ins = paths
+            with self.assertRaisesRegex(RuntimeError, "Unexpected systemd drop-in"):
+                self.command()
+        self.drop_ins = str(path)
+        self.reload_needed = "yes"
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            self.command()
+        self.reload_needed = "no"
+        path.parent.chmod(0o770)
+        with self.assertRaisesRegex(RuntimeError, "Unsafe systemd directory"):
+            self.command()
+        path.parent.chmod(0o750)
+        path.chmod(0o660)
+        with self.assertRaisesRegex(RuntimeError, "root-managed"):
+            self.command()
+        path.chmod(0o640)
+        preview = self.command("check-update")
+        path.write_bytes(path.read_bytes() + b"[Service]\nExecStartPre=/bin/false\n")
+        with self.assertRaisesRegex(RuntimeError, "Unexpected settings"):
+            dns.manage(dict(operation="upgrade", runtime=self.runtime, unit=self.template,
+                            config_hash=dns.digest(self.config), expected=preview["plan"]))
+        moved = path.rename(self.root / "other.conf")
+        path.symlink_to(moved)
+        with self.assertRaisesRegex(RuntimeError, "root-managed"):
+            self.command()
+        self.assertFalse(self.restarts)
+        self.assertFalse(dns.LOCK.exists())
 
     def test_full_upgrade_and_rollback_restore_saved_database_without_mixing_journals(self):
         self.use_full_service()
@@ -387,7 +443,7 @@ CONFIG = Path({str(dns.CONFIG)!r})
 UNIT = Path({str(dns.UNIT)!r})
 LOCK = Path({str(dns.LOCK)!r})
 RECOVERY = Path({str(dns.RECOVERY)!r})
-def service_state():
+def service_state(runtime):
     return dict(ActiveState='active')
 def identity(*images):
     return 'cid', 123

@@ -1,0 +1,13 @@
+---
+- name: Validate optional DNS filter settings
+  ansible.builtin.assert:
+    that:
+      - dnsfilter_mode | default('full') in ['full', 'lightweight']
+      - dnsfilter_block_malware | default(true) is boolean
+      - dnsfilter_block_porn | default(false) is boolean
+      - dnsfilter_block_ads | default(false) is boolean
+      - (wireguard_port | wireguard_number(1, 65535)) not in [1053, 18080]
+      - (ansible_port | default(22) | wireguard_number(1, 65535)) not in [1053, 18080]
+      - ansible_facts.architecture in ['x86_64', 'aarch64']
+    fail_msg: 'dnsfilter requires full or lightweight mode, boolean filter flags, an amd64/arm64 server, and dedicated ports 1053 and 18080.'
+  when: dnsfilter_enabled | default(false)

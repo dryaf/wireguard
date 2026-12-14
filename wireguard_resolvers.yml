@@ -8,6 +8,13 @@
     - name: Validate the requested list operation
       ansible.builtin.assert:
         that: dnsfilter_resolver_action in ['refresh', 'rollback']
+    - name: Confirm dnsfilter-rollback-resolvers before applying changes
+      ansible.builtin.include_tasks: tasks/confirm_operation.yml
+      vars:
+        confirmation_action: dnsfilter-rollback-resolvers
+        confirmation_effect: "Replace the current encrypted DNS resolver list with the previous revision."
+      when: dnsfilter_resolver_action == 'rollback'
+
     - name: Apply the resolver list operation
       ansible.builtin.include_role:
         name: dnsfilter

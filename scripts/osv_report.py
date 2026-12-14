@@ -5,6 +5,19 @@ from pathlib import Path
 import sys
 
 
+def advisory_groups(item):
+    groups = item.get("groups") or [{"ids": [entry["id"]]} for entry in item.get("vulnerabilities", [])]
+    for group in groups:
+        identifiers = set(group["ids"])
+        if not identifiers:
+            raise ValueError("Incomplete OSV vulnerability group")
+        analysis = group.get("experimental_analysis", {})
+        excluded = all(analysis.get(identifier, {}).get("unimportant", False)
+                       or analysis.get(identifier, {}).get("called", True) is False
+                       for identifier in identifiers)
+        yield group, identifiers, excluded
+
+
 def summarize(data):
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         raise ValueError("Incomplete OSV report: missing results array")
@@ -14,15 +27,7 @@ def summarize(data):
             package = item["package"]
             key = (package["ecosystem"], package["name"], package["version"])
             packages.add(key)
-            groups = item.get("groups") or [{"ids": [entry["id"]]} for entry in item.get("vulnerabilities", [])]
-            for group in groups:
-                identifiers = set(group["ids"])
-                if not identifiers:
-                    raise ValueError("Incomplete OSV vulnerability group")
-                analysis = group.get("experimental_analysis", {})
-                excluded = all(analysis.get(identifier, {}).get("unimportant", False)
-                               or analysis.get(identifier, {}).get("called", True) is False
-                               for identifier in identifiers)
+            for _, identifiers, excluded in advisory_groups(item):
                 if excluded:
                     filtered.update(identifiers)
                 else:

@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import socket
 import subprocess
 import sys
@@ -26,7 +28,9 @@ class SSHPreflightTests(unittest.TestCase):
         endpoints = [("first", "192.0.2.1", 22, {"ansible_user": "root"}),
                      ("second", "192.0.2.2", 2222, {"ansible_user": "admin"})]
         with patch.object(container_cli, "servers", return_value=endpoints), patch.object(container_cli, "run") as command:
-            container_cli.check_ssh()
+            for name in ("first", "second"):
+                with patch.dict(os.environ, WG_SERVER=name):
+                    container_cli.check_ssh()
         self.assertEqual(command.call_count, 2)
         for call in command.call_args_list:
             for setting in ("BatchMode=yes", "PasswordAuthentication=no", "KbdInteractiveAuthentication=no",
@@ -197,6 +201,82 @@ class ContainerLauncherTests(unittest.TestCase):
         return subprocess.run(["make", "--no-print-directory", command], cwd=ROOT,
                               env=self.environment, text=True, capture_output=True, check=check)
 
+    def test_terminal_uses_compact_output_and_verbose_restores_the_full_log(self):
+        log = self.root / "build"
+        self.engine.write_text(self.engine.read_text().replace(
+            "elif args[0] == 'build':",
+            "elif args[0] == 'build':\n"
+            f"    pathlib.Path({str(log)!r}).write_text(json.dumps(args))\n"
+            "    print('engine notice', file=sys.stderr)\n"
+            "    print('routine build output')"))
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        for verbose in ("0", "1"):
+            with self.subTest(verbose=verbose):
+                result = subprocess.run(["make", "--no-print-directory", "syntax-check", f"WG_VERBOSE={verbose}"],
+                                        cwd=ROOT, env=self.environment, stdin=slave, stdout=slave,
+                                        stderr=subprocess.PIPE, text=True, check=True, timeout=10)
+                self.assertTrue(select.select([master], [], [], 2)[0])
+                args = json.loads(os.read(master, 4096))
+                self.assertEqual("--quiet" in json.loads(log.read_text()), verbose == "0")
+                self.assertEqual("WG_COMPACT=1" in args, verbose == "0")
+                self.assertIn("engine notice", result.stderr)
+                self.assertEqual("routine build output" in result.stderr, verbose == "1")
+
+    def test_plain_terminal_forwards_only_fixed_color_settings(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        self.environment.update(TERM="xterm", NO_COLOR="", WG_PLAIN="0")
+        for option in ("", "NO_COLOR=private-value", "WG_PLAIN=1", "TERM=dumb"):
+            with self.subTest(option=option):
+                command = ["make", "--no-print-directory", "syntax-check"]
+                if option:
+                    command.append(option)
+                subprocess.run(command, cwd=ROOT, env=self.environment, stdin=slave, stdout=slave,
+                               stderr=slave, check=True, timeout=10)
+                self.assertTrue(select.select([master], [], [], 2)[0])
+                output = os.read(master, 4096).decode()
+                self.assertNotIn("private-value", output)
+                args = json.loads(output.splitlines()[-1])
+                self.assertIn("--tty", args)
+                self.assertEqual("NO_COLOR=1" in args, bool(option))
+                self.assertEqual("TERM=dumb" in args, bool(option))
+                self.assertEqual("\033[" in output, not option)
+
+    def test_build_failure_preserves_status_and_stops_before_launch(self):
+        self.environment.update(WG_MENU="1", WG_VERBOSE="0")
+        self.engine.write_text(self.engine.read_text().replace(
+            "elif args[0] == 'build':",
+            "elif args[0] == 'build':\n    assert '--quiet' in args\n    print('build details')\n    sys.exit(37)"))
+        result = subprocess.run([ROOT / "scripts/container", "test"], env=self.environment,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 37)
+        self.assertIn("Image build failed (exit 37)", result.stderr)
+        self.assertIn("build details", result.stderr)
+        self.assertIn("WG_VERBOSE=1", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_server_picker_only_mounts_the_inventory_offline(self):
+        inventory = self.root / "inventory.ini"
+        inventory.write_text("[servers]\none\n")
+        for command in ("server-list", "menu-servers", "menu-select"):
+            with self.subTest(command=command):
+                args = json.loads(subprocess.check_output([ROOT / "scripts/container", command], env=self.environment))
+                self.assertIn("--network=none", args)
+                self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "--mount"],
+                                 [f"type=bind,src={inventory},dst=/run/wireguard/inventory.ini,readonly"])
+
+    def test_server_picker_only_prints_valid_aliases_and_endpoints(self):
+        with patch.object(container_cli, "servers", return_value=[("one", "192.0.2.1", 22, {"secret": "value"})]), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            container_cli.main("menu-servers", [])
+            self.assertEqual(output.getvalue(), "one\t192.0.2.1:22\n")
+        with patch.object(container_cli, "servers", return_value=[("all", "192.0.2.1", 22, {})]):
+            with self.assertRaisesRegex(ValueError, "alias"):
+                container_cli.main("menu-servers", [])
+
     def test_tests_and_syntax_checks_have_no_network_credentials_or_host_mounts(self):
         self.environment.update(SSH_AUTH_SOCK="/sensitive/agent", CLIENT_NAME="private-name", DNS_SERVER="10.0.0.1")
         for command in ("test", "syntax-check", "deps-check", "dnsfilter-test"):
@@ -222,8 +302,20 @@ class ContainerLauncherTests(unittest.TestCase):
         with socket.socket(socket.AF_UNIX) as agent:
             agent_path = str(self.root / "agent")
             agent.bind(agent_path)
-            self.environment.update(SSH_AUTH_SOCK=agent_path, CLIENT_NAME="alice;echo unexpected")
+            self.environment.update(SSH_AUTH_SOCK=agent_path, CLIENT_NAME="alice;echo unexpected",
+                                    WG_SERVER="vpn", WG_CONFIRM_REMOVE="vpn/alice")
             args = json.loads(self.invoke("vpn-client-add").stdout)
+            removal = json.loads(self.invoke("vpn-client-remove").stdout)
+            self.assertIn("WG_SERVER", args)
+            self.assertIn("WG_SERVER", removal)
+            self.assertNotIn("WG_MENU_ENDPOINT", args)
+            self.environment.update(WG_CONFIRM="dnsfilter-rollback/vpn")
+            self.assertIn("WG_CONFIRM", json.loads(self.invoke("dnsfilter-rollback").stdout))
+            self.assertNotIn("WG_CONFIRM", json.loads(self.invoke("dnsfilter-status").stdout))
+            self.environment.update(WG_MENU="1", WG_MENU_ENDPOINT="192.0.2.1:22")
+            self.assertIn("WG_MENU_ENDPOINT", json.loads(self.invoke("vpn-check").stdout))
+            self.assertIn("WG_CONFIRM_REMOVE", removal)
+            self.assertNotIn("WG_CONFIRM_REMOVE", args)
         mounts = [args[index + 1] for index, arg in enumerate(args) if arg == "--mount"]
         self.assertEqual(mounts, [
             f"type=bind,src={self.root}/inventory.ini,dst=/run/wireguard/inventory.ini,readonly",
@@ -232,6 +324,7 @@ class ContainerLauncherTests(unittest.TestCase):
             f"type=bind,src={self.root}/clients,dst=/workspace/clients",
         ])
         self.assertIn("CLIENT_NAME", args)
+        self.assertIn("WG_CLIENTS_DIR", args)
         self.assertNotIn("alice;echo unexpected", args)
 
     def test_missing_engine_fails_without_host_fallback(self):
@@ -249,7 +342,6 @@ class ContainerLauncherTests(unittest.TestCase):
             self.environment.update(SSH_AUTH_SOCK=agent_path, CLIENT_NAME='unrelated', DNSFILTER='no')
             commands = ('vpn-check', 'vpn-debug', 'dnsfilter-admin-setup', 'dnsfilter-status', 'dnsfilter-logs',
                         'dnsfilter-monitor', 'dnsfilter-update-resolvers', 'dnsfilter-rollback-resolvers',
-                        'dnsfilter-renewal-setup', 'dnsfilter-renew', 'dnsfilter-renewal-disable',
                         *container_cli.DNSFILTER_RELEASES, *container_cli.DNSFILTER_CHANGES)
             for command in commands:
                 with self.subTest(command=command):
@@ -264,10 +356,72 @@ class ContainerLauncherTests(unittest.TestCase):
                     self.assertNotIn('CLIENT_NAME', args)
                     self.assertEqual(args[-1], command)
 
+    def test_renewal_mounts_only_the_selected_alias_and_can_disable_offline(self):
+        import shutil
+        (self.root / "scripts").mkdir()
+        for name in ("container", "terminal.sh", "renewal_timer"):
+            shutil.copy2(ROOT / "scripts" / name, self.root / "scripts" / name)
+        (self.root / "inventory.ini").write_text("[servers]\nvpn\n")
+        (self.root / "known_hosts").write_text("fixture")
+        self.environment.update(WG_SERVER="vpn", XDG_CONFIG_HOME=str(self.root / "config"))
+        launcher = str(self.root / "scripts/container")
+        state = self.root / ".container/renewal/vpn"
+        with socket.socket(socket.AF_UNIX) as agent:
+            agent.bind(str(self.root / "agent"))
+            self.environment.update(SSH_AUTH_SOCK=str(self.root / "agent"))
+            args = json.loads(subprocess.check_output([launcher, "dnsfilter-renew"], env=self.environment))
+            self.assertIn(f"type=bind,src={state},dst=/run/wireguard/renewal", args)
+            self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+            self.assertNotIn("INWX_PASSWORD", args)
+        (state / "inwx.json").write_text("{}")
+        self.environment.pop("SSH_AUTH_SOCK")
+        args = json.loads(subprocess.check_output([launcher, "dnsfilter-renewal-disable"], env=self.environment))
+        self.assertIn("--network=none", args)
+        self.assertNotIn("ssh-agent", str(args))
+
+    def test_local_timer_targets_one_server_and_has_no_provider_environment(self):
+        manager = self.root / "systemctl"
+        manager.write_text("""#!/bin/sh
+echo "$@" >> "$XDG_CONFIG_HOME/commands"
+test "$2" != is-enabled
+""")
+        manager.chmod(0o700)
+        env = dict(self.environment, PATH=str(self.root) + ":" + os.environ["PATH"], WG_SERVER="vpn",
+                   XDG_CONFIG_HOME=str(self.root), INWX_PASSWORD="fixture-secret")
+        script = """
+set -eu
+source ./scripts/terminal.sh
+fail() { echo "$1" >&2; exit 1; }
+project_root="$PWD"
+inventory="$WG_INVENTORY"
+known_hosts="$WG_KNOWN_HOSTS"
+engine=podman
+agent_socket=/tmp/test-agent
+operation="$1"
+source ./scripts/renewal_timer
+"""
+        def invoke(operation, answer=""):
+            subprocess.run(["bash", "-c", script, "timer", operation], cwd=ROOT, env=env,
+                           input=answer, text=True, capture_output=True, check=True)
+
+        unit = self.root / "systemd/user/dnsfilter-renew-vpn.service"
+        invoke("dnsfilter-renewal-setup", "n\n")
+        self.assertFalse(unit.exists())
+        invoke("dnsfilter-renewal-setup", "y\n")
+        self.assertIn("WG_SERVER=vpn", unit.read_text())
+        self.assertIn("make --no-print-directory dnsfilter-renew", unit.read_text())
+        self.assertNotIn("fixture-secret", unit.read_text())
+        self.assertIn("Persistent=true", unit.with_suffix(".timer").read_text())
+        invoke("dnsfilter-renewal-disable")
+        commands = (self.root / "commands").read_text()
+        self.assertIn("--user enable --now dnsfilter-renew-vpn.timer", commands)
+        self.assertIn("--user disable --now dnsfilter-renew-vpn.timer", commands)
+
     def test_backup_launcher_limits_mounts_and_verifies_offline(self):
         import shutil
         (self.root / "scripts").mkdir()
-        shutil.copy2(ROOT / "scripts/container", self.root / "scripts/container")
+        for name in ("container", "terminal.sh"):
+            shutil.copy2(ROOT / "scripts" / name, self.root / "scripts" / name)
         (self.root / "inventory.ini").write_text("[servers]\n")
         (self.root / "known_hosts").write_text("fixture")
         with socket.socket(socket.AF_UNIX) as agent:
@@ -323,11 +477,15 @@ class ContainerLauncherTests(unittest.TestCase):
 
 
 class ContainerCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(container_cli, "servers", return_value=[("vpn", "192.0.2.1", 22, {"ansible_user": "root"})]))
+
     def test_vpn_check_and_debug_dispatch_to_the_same_read_only_playbook(self):
         for command in ("vpn-check", "vpn-debug"):
             with self.subTest(command=command), patch.object(container_cli, "run") as execute:
                 container_cli.main(command, [])
-                execute.assert_called_once_with("ansible-playbook", "-i", container_cli.INVENTORY, "server_debug_vpn.yml")
+                execute.assert_called_once_with("ansible-playbook", "-i", container_cli.INVENTORY, "server_debug_vpn.yml", "--limit", "vpn",
+                                                operation=command)
 
     def test_ansible_runs_filters_templates_and_local_delegation_as_non_root(self):
         with tempfile.TemporaryDirectory() as directory:

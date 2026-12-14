@@ -82,7 +82,11 @@
         marker: "# {mark} ANSIBLE WIREGUARD PRIVATE SERVICES"
         insertbefore: "(?m)^-A {{ item.chain }} "
         block: "{{ lookup('template', 'templates/ufw-private-services.rules.j2') }}"
-        validate: "{{ item.validator }} --test --noflush %s"
+        # Keep the IPv6 guard on disk for recovery boots even on IPv4-only kernels.
+        validate: >-
+          {{ item.validator ~ ' --test --noflush %s'
+             if item.validator == 'iptables-restore' or wireguard_ipv6_sysctl.stat.exists | default(true)
+             else omit }}
       loop: "{{ wireguard_ufw_files }}"
 
 - name: Deny other incoming traffic by default

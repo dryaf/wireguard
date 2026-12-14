@@ -11,6 +11,7 @@ from cryptography import x509
 import yaml
 
 import server_state as state
+from cli_output import notice
 from dnsfilter import runtime
 from dnsfilter_admin import ADMIN_HASH, admin_hostname
 from wireguard import wireguard_address, wireguard_gateway, wireguard_number, wireguard_peer_networks
@@ -54,8 +55,6 @@ def check_database(db):
 
 
 def check_admin(directory, admin, config, settings):
-    if admin["allowed_clients"][0] not in wireguard_peer_networks(config):
-        raise ValueError("Administrator is not enrolled")
     domain = admin_hostname(admin)
     cert = directory / "admin.crt"
     ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, directory / "admin.key", password="")
@@ -72,9 +71,13 @@ def check_admin(directory, admin, config, settings):
     now = datetime.now(timezone.utc)
     if leaf.not_valid_before_utc > now:
         raise ValueError("Certificate is not yet valid")
-    if leaf.not_valid_after_utc <= now:
+    if admin["allowed_clients"][0] not in wireguard_peer_networks(config):
         settings["dnsfilter_admin_peer"] = "disabled"
-        print("Expired certificate. HTTPS will remain off until you run make dnsfilter-admin-setup.")
+        notice("The DNS administrator is no longer enrolled. Recovery will leave HTTPS and renewal off. "
+               "Run make dnsfilter-admin-setup to reassign access.", "warning")
+    elif leaf.not_valid_after_utc <= now:
+        settings["dnsfilter_admin_peer"] = "disabled"
+        notice("Expired certificate. HTTPS will remain off until you run make dnsfilter-admin-setup.", "warning")
     return domain
 
 

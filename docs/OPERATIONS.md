@@ -25,13 +25,178 @@ locks, never upgraded as a side effect of a normal command.
 
 ## Setup
 
+### Guided installation
+
+Complete the first two [README](../README.md) steps, then run `make setup`
+in an interactive terminal. Keep the provider console open with the VPS RSA
+fingerprint available. The wizard uses `WG_INVENTORY` or `inventory.ini`.
+Creating an inventory assigns the alias `vpn`. An existing inventory is
+reused. To preselect a host, run `WG_SERVER=staging make setup`.
+
+Confirm the endpoint and verify the host fingerprint. The wizard tests SSH
+and administrator access before asking you to apply the firewall, WireGuard
+and DNS settings, and system hardening. It then tests a fresh SSH connection,
+checks automatic updates and runs `make vpn-check`. Review any warnings.
+The provider console checks, reboot and client enrollment remain manual.
+
+Press `r` after correcting a failed command to retry that step. Enter stops
+the wizard at the retry prompt. Changes already made remain in effect.
+Retry is available during this session only. To continue later, use the
+individual commands under **Set up a new server**. Standalone `make setup`
+exits with a nonzero status on cancellation, failure or redirected input
+or output. For automation, use the direct targets.
+
 ### Initialize
 Initialize the server IP, username, and SSH port.
 
 ```shell
 make init
 ```
-The `make init` command will prompt you for the server host, server username, and SSH port (default: 22).
+Enter the server host, SSH username and port. Enter accepts port 22. Invalid
+ports prompt again without losing the host or username.
+
+### Interactive menu
+
+Run `make` or `make menu` and enter a number. Under **Set up a new server**,
+choose **Guided installation** or run an individual step. Use
+`b` for the parent menu, `h` to toggle Make shortcuts and `q` to quit. Ctrl-C
+stops a running log stream. Press Enter after an action to return to its menu.
+
+Browsing requires no container or SSH agent. Press `s` to choose a server or
+wait until the first server action. The picker reads the inventory in an
+offline container and selects a single host automatically. With multiple
+hosts, choose a number or alias. Press Enter or `b` to cancel without changing
+the current selection. Start with `WG_SERVER=staging make menu` to preselect a
+host. The menu checks that alias on first use and shows the SSH address and
+port in the header. Each command checks the endpoint again. If it changes,
+review the inventory and press `s` to select the server again. The selection
+lasts for this menu session only.
+
+The menu asks for client names, revocation confirmation and DNS choices afresh.
+For scripted input via `CLIENT_NAME`, `WG_CONFIRM_REMOVE`, `DNSFILTER`,
+`DNSFILTER_MODE` or `DNS_SERVER`, use the direct Make targets. Run `make help`
+for the list. Redirecting menu input or output also prints the list.
+
+### Terminal colors and plain text
+
+The menu and controller use cyan for navigation and progress, green for
+success, yellow for warnings and confirmations, and red for failures.
+The text gives the same information with color disabled.
+
+- Run `make menu WG_PLAIN=1` to disable color for a whole menu session.
+- Use `make setup WG_PLAIN=1` for the installation wizard or add `WG_PLAIN=1`
+  to any direct Make command.
+- Set `export NO_COLOR=1` to disable color for the shell session. Any
+  nonempty value, including `0`, disables color. Use `unset NO_COLOR`
+  to return to automatic detection.
+
+Both settings apply to Ansible, including when `WG_VERBOSE=1` is set.
+The CLI disables styling for redirected output and `TERM=dumb`.
+Server list rows and image IDs remain plain even in a color terminal.
+
+### Progress and failed commands
+
+The menu reports the duration of each action, including time spent answering
+prompts. The wizard also counts retry attempts and reports total installation
+time when all checks finish. During longer operations such as `make vpn-check`,
+a message every 30 seconds tells you that the controller is still waiting for
+Ansible. It cannot tell you how much work remains on the server.
+
+Interactive commands use compact output. The controller hides build steps,
+routine successful tasks, skipped tasks, include notices and a repeated DSA
+deprecation notice from Ansible's SSH import. It keeps task changes, reports,
+warnings from playbooks, failure details and the play recap visible.
+
+Run `make build WG_VERBOSE=1` to troubleshoot the controller build locally.
+Use `make menu WG_VERBOSE=1` for standard output throughout the session, or add
+`WG_VERBOSE=1` to a single Make command. This restores the normal Ansible
+display without enabling debug tracing. The default `vpn-check` summary stays
+concise when redirected. Use `make vpn-debug` for detailed diagnostic logs.
+Custom `scripts/container playbook` invocations retain their usual Ansible output.
+
+Progress messages go to the terminal on standard error. DNS upgrades
+continue to report elapsed
+time on standard error even in redirected logs.
+
+When SSH or Ansible fails, look for the command name and exit status just
+above Make's error. Check that you have the right alias with `make server-list`.
+For connection failures, use `WG_SERVER=staging make check-ssh`, substituting
+your alias for `staging`. After an interruption, check what took effect before
+retrying any change.
+
+### Choose the target
+
+Run `make server-list` for the inventory aliases and SSH endpoints. It uses
+a read-only inventory mount in an offline container and needs no SSH agent.
+
+Each management command uses one server, including SSH trust, monitors, client
+changes, DNS, operating system maintenance and restores. With one server in
+`[servers]` the CLI selects it automatically. With several hosts, the menu,
+wizard and direct commands accept a listed number or an exact alias. Enter
+or `b` cancels. Use `@alias` at the prompt for a numeric alias or a shortcut
+such as `@q`. When a number could refer to two different servers, the picker
+asks you to disambiguate.
+
+Use `WG_SERVER=staging make vpn-check` for an explicit choice. The container
+launcher also accepts `--limit staging` for server commands. If both are
+supplied, they must agree. These options require exact inventory aliases.
+Numbers at the interactive prompt are session-specific, so scripts must
+use aliases. Noninteractive runs with multiple servers require an explicit
+choice. Run the command separately for each intended server. Give hosts
+unique names that do not overlap with group names.
+
+### Scripted commands
+
+Direct Make targets work without the menu. For example, these checks use the
+same server whether the alias comes from the environment, a Make variable or
+the launcher.
+
+```shell
+WG_SERVER=staging make vpn-check
+make vpn-debug WG_SERVER=staging
+./scripts/container vpn-check --limit staging
+```
+
+Use `make server-list` for tab-separated alias and endpoint rows. To capture
+an image ID, use `image_id=$(make build)`. Keep standard error separate from
+the captured output. Test the exit status even if a command prints a report.
+Make returns a nonzero status on failure. Use `./scripts/container` directly
+when a script needs the controller's specific exit code.
+
+### Confirming destructive changes
+
+Read the effect and verify the server before typing the exact phrase shown.
+Enter, `yes`, and mismatched phrases cancel a typed confirmation. Earlier
+completed steps remain in effect. Check-mode previews skip these prompts.
+
+The examples use the inventory alias `vpn` and client `phone`. Substitute your
+own names. For scripts, set `WG_CONFIRM` on a single direct command. The menu
+and wizard ignore inherited confirmations and ask again.
+
+| Operation | Exact phrase for this example |
+| --- | --- |
+| Replace managed firewall rules | `vpn-firewall-setup/vpn` |
+| Harden SSH and remove saved iptables rules | `server-hardening/vpn` |
+| Remove saved SSH trust | `clean_known_hosts/vpn` |
+| Roll back DNS and replace the full-mode SQLite database | `dnsfilter-rollback/vpn` |
+| Roll back the encrypted DNS resolver list | `dnsfilter-rollback-resolvers/vpn` |
+| Revoke all peers with missing or invalid PSKs | `revoke-insecure/vpn` |
+| Rotate a client’s static PSK | `rotate-psk/vpn/phone` |
+| Replace a saved HTTPS administrator grant through VPN setup | `dnsfilter-admin-setup/vpn` |
+| Remove the grant through VPN setup | `dnsfilter-admin-disable/vpn` |
+
+For example, review the DNS rollback plan before running the second command.
+
+```bash
+WG_SERVER=vpn ./scripts/container dnsfilter-rollback --check
+WG_SERVER=vpn WG_CONFIRM=dnsfilter-rollback/vpn make dnsfilter-rollback
+```
+
+A missing or incorrect confirmation stops unattended execution. Client removal
+retains its separate `WG_CONFIRM_REMOVE=vpn/phone` check. Restoring a backup
+requires typing `RESTORE vpn`. Guided HTTPS reassignment and deletion of saved
+INWX credentials require interactive confirmation with `dnsfilter-admin-setup/vpn`
+and `dnsfilter-renewal-disable/vpn`, respectively.
 
 ### SSH access
 
@@ -53,7 +218,7 @@ malformed or ambiguous input and mismatches leave existing trust unchanged.
 Verified keys are saved in `.container/known_hosts`,
 which is excluded from Git and container builds. Ordinary deployment commands mount
 this file read-only and require strict host-key checking. `make clean_known_hosts`
-explicitly removes the inventory servers from this project-specific file.
+removes the selected server from this project-specific file.
 
 Run `make check-ssh` before and after hardening. It uses the patched container client
 to verify key-only access and, for a non-root inventory user, passwordless sudo.
@@ -70,18 +235,36 @@ Docker Desktop on macOS uses its `/run/host-services/ssh-auth.sock` proxy. An ag
 mount permits the running deployment to authenticate with the keys loaded in that
 agent, so it is provided only to commands that connect to the servers.
 
+### Settings on repeat runs
+
+Setup, hardening, firewall configuration and client enrollment read the
+gateway’s saved interface settings. Explicit playbook and inventory values
+take precedence. On a new server the defaults are `10.99.0.1/24`, UDP
+`51820`, MTU `1280` and Rosenpass UDP `9999`. If the existing interface
+settings cannot be parsed, inspect `/etc/wireguard/wg0.conf` and
+`/etc/wireguard/rosenpass/port` before retrying.
+
+VPN setup keeps the existing APT schedule and unattended-upgrades policy
+on a configured gateway. Use `make enable-auto-upgrades` or
+`make disable-auto-upgrades` to change the schedule. A restore applies
+the backup’s saved update setting.
+
 ### VPN Server Setup
 To set up the WireGuard server, run the following command:
 
 ```shell
 make vpn-server-setup
 ```
-This command first asks whether to use [dnsfilter](https://github.com/dryaf/dnsfilter)
-for all VPN clients (`yes/no`, default `no`). Choosing `yes` installs or updates the
-filter and enables malware blocking while allowing adult sites. Ads filtering is
-off and there are no whitelist exceptions by default.
+Press Enter to keep the route in the managed WireGuard configuration. A new
+gateway defaults to external DNS at `1.1.1.1`. An unrecognized route requires
+an explicit choice. Answer `yes` to use [dnsfilter](https://github.com/dryaf/dnsfilter).
+A new full deployment enables ad and malware filtering. Existing DNS policies
+keep their category selections.
 
 ```shell
+# Keep the managed DNS route during unattended setup.
+DNSFILTER=keep make vpn-server-setup
+
 # Enable filtering without an interactive prompt.
 DNSFILTER=yes make vpn-server-setup
 
@@ -89,8 +272,10 @@ DNSFILTER=yes make vpn-server-setup
 DNSFILTER=no DNS_SERVER=9.9.9.9 make vpn-server-setup
 ```
 
-Choosing `no` asks for an IPv4 DNS server (default: 1.1.1.1). The address and filter
-choice are validated and passed as JSON data to Ansible.
+Choosing `no` asks for an IPv4 DNS server. Enter reuses the current external
+resolver. When switching from filtering or setting up a new server, Enter
+uses `1.1.1.1`. The address and filter choice are validated and passed as
+JSON data to Ansible.
 VPN clients send DNS requests through the tunnel; the server redirects them to this resolver.
 Use `10.99.0.1` only if you have separately installed a DNS service listening on that address.
 The playbook preserves the host's resolver configuration and existing VPN peers when rerun.
@@ -207,8 +392,10 @@ Use `make vpn-monitor` to follow the service logs alongside WireGuard.
 `/metrics` endpoints, managed port-53 redirects and encrypted DNS restrictions.
 It makes no configuration changes. A running filter without VPN redirect rules does not mean
 VPN clients use that filter; this can happen after setup with `DNSFILTER=no`.
-An unhealthy service is reported as `healthy: false`; this diagnostic command's exit
-status is not a substitute for reading the health field.
+An unhealthy service prints `healthy: false` and exits with an error after the
+report. Check `make dnsfilter-logs` and `make vpn-check` on that server. A healthy
+service alone does not establish that the redirect rules are active.
+`make vpn-server-status` also exits with an error if `wg show wg0` fails.
 
 Category commands use the same deployment lock, candidate validation, UDP/TCP probe
 and rollback path as installation. They reuse the immutable image in the installed
@@ -225,7 +412,7 @@ policies and are not three independent domain lists. All three flags off selects
 only the unfiltered resolver. Changes restart DNS briefly and clear its cache and counters.
 
 `make dnsfilter-logs` reads the latest 100 journal entries; `make dnsfilter-monitor`
-follows them until Ctrl-C. These commands select the first inventory server and use
+follows them until Ctrl-C. These commands use the selected server and run
 `sudo -n` when the SSH administrator is not root. Journal selection includes both
 the systemd service and `CONTAINER_NAME=wireguard-dnsfilter`, because Podman's conmon
 may log from a separate scope. Historical container entries remain available after
@@ -335,7 +522,7 @@ make dnsfilter-upgrade
 make dnsfilter-status
 ```
 
-The controller runs `wireguard_dnsfilter.yml` one inventory server at a time.
+The controller runs `wireguard_dnsfilter.yml` on the selected server.
 To rehearse on one server, select its inventory with `WG_INVENTORY` or run
 `./scripts/container dnsfilter-check-update --limit staging` followed by
 `./scripts/container dnsfilter-upgrade --limit staging`. The update check only reads
@@ -486,6 +673,11 @@ terminal on your computer, run the following command using your usual SSH agent.
 make dnsfilter-admin-setup
 ```
 
+On a repeat run, Enter keeps the installed hostname, enrolled administrator
+address, installed certificate and existing password. If that peer is no
+longer enrolled, choose another device. Select `certbot` explicitly to
+deploy a renewed Certbot certificate.
+
 1. Select the inventory server if there is more than one. Enter the DNS hostname
    without a scheme, port or path. Select your device’s VPN IP from the list of
    enrolled individual IPv4 addresses. Check the address in the device’s WireGuard
@@ -531,39 +723,67 @@ and packages are separate and remain on the server.
 
 #### Automatic renewal with INWX
 
-Once the administrator dashboard works, run `make dnsfilter-renewal-setup`
-from an interactive terminal. This option requires a zone managed through the
+Run these commands **on the controller** once HTTPS administration works.
+Replace `vpn` with the inventory alias. Keep the dashboard A record pointing
+to the private gateway. The DNS zone must be managed through the
 [INWX DNS API supported by Lego](https://go-acme.github.io/lego/dns/inwx/).
-Keep the A record pointing to the private gateway. Review the subscriber terms,
-then enter an ACME contact email and dedicated INWX credentials. Grant only the
-DNS access this zone needs. If required, use the TOTP seed, which grants the
-server the ability to generate codes. Keep these values out of the inventory,
-shell arguments and Git. The controller sends them on SSH stdin. The gateway
-stores them in `/etc/wireguard-dnsfilter/renewal/inwx.json` with mode 0600,
-outside the container mount.
-
-Setup installs the packaged Lego client and requests a separate Let's Encrypt
-certificate via DNS-01. It leaves the existing Certbot lineage intact. Lego
-handles TXT creation and cleanup. No public HTTP listener is required. A
-persistent systemd timer checks twice daily with random delay and renews within
-30 days of expiry. Only a changed pair triggers a DNS restart. The helper checks
-the chain, hostname, validity and private key before deployment and restores
-the previous pair if the DNS health or UDP/TCP probes fail.
 
 ```bash
-make dnsfilter-renew          # check now, including deployment of pending Lego output
-make dnsfilter-status         # inspect certificate_expiry and certificate_renewal_timer
-make dnsfilter-renewal-disable  # confirm to stop checks and delete the INWX settings
+WG_SERVER=vpn make dnsfilter-renewal-setup
+WG_SERVER=vpn make dnsfilter-renew
+WG_SERVER=vpn make dnsfilter-status
 ```
 
-Check `sudo journalctl -u wireguard-dnsfilter-renew.service` on the gateway for
-timer failures. Check the provider account, time, DNS delegation and outbound
-connectivity. If `renewal/pending` remains after an interruption, stop changes
-and preserve both the installed files and staged originals. Check the matching
-pair and DNS health before clearing recovery files. Re-run setup after changing
-the administrator hostname or provider credentials. Disabling renewal leaves
-the installed certificate and Lego account on disk. Revoke obsolete provider
-access and protect older backups containing the credentials.
+Setup shows the active dashboard hostname and gateway before asking for
+agreement to the subscriber terms, an ACME contact email, the INWX username
+and password, and an optional TOTP seed. Use a dedicated account with the
+minimum required zone access. A seed allows anyone with it to generate codes.
+Enter these values only in the prompts. The pinned
+[Lego client](https://github.com/go-acme/lego/releases/tag/v5.10.2) runs on
+the controller and handles the DNS-01 challenge and TXT cleanup. Initial
+setup requests a separate certificate and leaves the Certbot lineage intact.
+
+**Protect the controller.** The credentials are stored locally in plaintext in
+`.container/renewal/vpn/inwx.json` (0600). The private directory (0700) also
+contains the ACME account and certificate keys under `lego/`. Only renewal
+commands mount this server's directory. It is excluded from Git, container
+builds and gateway backups. Protect the disk and keep a separate secure backup
+of local state. The gateway receives the TLS chain and corresponding private
+key over verified SSH. It checks the chain, hostname, validity and key,
+then restarts DNS only for a changed pair. Failed health or UDP/TCP checks
+trigger restoration of the previous pair.
+
+**Scheduling.** On Linux, accept the prompt for a persistent systemd user
+timer on the controller. It runs twice daily with a randomized delay. Lego
+checks the CA renewal instructions and a 30-day renewal window. The user
+session needs this checkout, a running container engine, network access, and
+an SSH agent with the deployment key loaded. The timer can catch up when
+the user session resumes. For other schedulers, run
+`WG_SERVER=vpn make dnsfilter-renew` daily from the checkout with that
+environment. The command needs no terminal after setup.
+
+```bash
+systemctl --user status dnsfilter-renew-vpn.timer
+journalctl --user -u dnsfilter-renew-vpn.service -n 50
+```
+
+Check `certificate_expiry` in `make dnsfilter-status`. The
+`certificate_renewal_timer` field describes the older **gateway** timer and
+can be inactive while controller renewal works. After an interrupted upload,
+repeat `make dnsfilter-renew` to deploy the cached certificate. If
+`renewal/pending` remains on the gateway, preserve the staged originals and
+check the installed pair and DNS health before clearing recovery files.
+Repeat setup after changing the endpoint, administrator hostname or provider
+credentials. After a failed first deployment repeat setup to enable the timer.
+
+**Disable or migrate.** Run `WG_SERVER=vpn make dnsfilter-renewal-disable`
+and check the target in the confirmation. With local settings, this removes
+the local INWX file and disables the user timer. The installed certificate and
+local Lego account remain. If the gateway has credentials from the older
+server-side workflow, setup refuses to run. With no local settings, the
+disable command offers to remove the gateway credentials and stop its timer.
+Revoke those old credentials at INWX and use fresh ones on the controller.
+Old encrypted backups may still contain the previous gateway credentials.
 
 #### Retrying a failed DNS challenge
 
@@ -604,6 +824,18 @@ space for the 512 MiB temporary validation filesystem, database growth and backu
 Back up the recovery sets and admin credentials separately on protected storage.
 An image upgrade snapshot does not replace regular off-host backups.
 
+If the release check reports a systemd override, inspect
+`systemctl cat wireguard-dnsfilter.service` on the gateway. Full mode also
+supports a single root-managed `/etc/systemd/system/wireguard-dnsfilter.service.d/dashboard.conf`
+with exactly the following WireGuard dependency. The release commands leave
+this file in place. Other overrides require review before an upgrade.
+
+```ini
+[Unit]
+Requires=wg-quick@wg0.service
+After=wg-quick@wg0.service
+```
+
 A rollback keeps current YAML settings and restores the matching SQLite snapshot.
 Later dashboard changes and statistics roll back too. The displaced volume stays
 under `/var/lib/wireguard-dnsfilter.previous-*` for manual recovery. Keep the
@@ -638,12 +870,17 @@ The controller build itself may need network access if layers are missing.
 
 The archive includes the WireGuard interface and key, peers, saved profiles,
 Rosenpass identities, reserved addresses, DNS YAML, an online SQLite snapshot
-including committed WAL data, dashboard credentials, Lego state and any stored
-INWX credentials. It remembers the project’s disabled automatic-update setting.
+including committed WAL data and dashboard credentials. Legacy gateway Lego
+state and INWX files are included if present. Controller renewal settings and
+ACME state remain on the controller. The archive remembers the project’s
+disabled automatic-update setting.
 Active enrollment, revocation and DNS recovery conflicts stop the backup.
 Verification checks the dashboard hostname against the certificate, checks the
-private key and password hash, and requires the administrator address to belong
-to an enrolled peer. Stored renewal credentials must name the same hostname.
+private key and password hash, and checks administrator enrollment. If a
+previous revocation left a stale grant, verification warns and recovery
+disables HTTPS administration and automatic renewal. The VPN and DNS remain
+recoverable. Reassign the grant with `make dnsfilter-admin-setup` and repeat
+renewal setup if needed. Stored renewal credentials must name the same hostname.
 This offline check cannot confirm public trust or log in to the DNS provider.
 Avoid simultaneous maintenance. The controller supports up to 192 MiB of
 uncompressed file content and uses its private temporary filesystem for checks.
@@ -672,7 +909,7 @@ and the pinned source downloads.
    SSH hardening only with verified key access. This also installs Fail2Ban and
    limits SSH to the inventory user.
 4. Recovery stages private files, rebuilds services with the saved network
-   settings, starts configured renewal and runs VPN diagnostics. An expired
+   settings, starts legacy renewal if present and runs VPN diagnostics. An expired
    admin certificate leaves HTTPS and automatic renewal off while VPN and DNS
    recover. Run `make dnsfilter-admin-setup` to install a valid pair. If you
    use INWX, run `make dnsfilter-renewal-setup` to enable renewal again.
@@ -719,6 +956,79 @@ them. Loopback, `wg0`, the configured SSH TCP port, and the WireGuard UDP port a
 exempt. These files run before UFW user rules; `ufw status` does not display their
 contents. Use `ufw show raw` to inspect the loaded rules, as described in the
 [UFW framework documentation](https://manpages.ubuntu.com/manpages/noble/man8/ufw-framework.8.html).
+
+### Kernel IPv6 policy
+
+This optional setting applies to Debian and Ubuntu hosts booted by local
+GRUB. It uses the Linux [`ipv6.disable=1` boot option](https://docs.kernel.org/networking/ipv6.html).
+After a reboot, IPv6 sockets, addresses and IPv6 loopback (`::1`) are
+unavailable across the host, including containers. Keep installing kernel
+security updates. The package scanner can still report IPv6 advisories.
+VPN client routes stay unchanged, including `::/0`.
+
+Before disabling IPv6, open the provider console and verify that SSH,
+DNS resolvers, VPN endpoints and any services or monitoring using IPv6
+can work over IPv4. Check for IPv6-only listeners and AAAA records. Confirm
+that your provider boots the local GRUB menu. Provider-supplied kernels,
+systemd-boot and direct kernel boot are outside this command’s scope.
+Do not run package upgrades concurrently.
+
+Use **Firewall and security** or run the following from the controller.
+
+```sh
+WG_SERVER=vpn make server-ipv6-status
+WG_SERVER=vpn ./scripts/container server-ipv6-disable --check
+WG_SERVER=vpn make server-ipv6-disable
+```
+
+GRUB must have a generated menu at `/boot/grub/grub.cfg` and an existing
+`/etc/default/grub.d/` directory. The base file `/etc/default/grub` is
+optional. The command never creates or edits it.
+
+Confirm with `server-ipv6-disable/vpn`. The command checks the actual SSH
+session for IPv4 and refuses a managed Rosenpass configuration with active
+peer entries using an IPv6 listener. It refreshes the existing WireGuard
+firewall helper so DNS protection works on IPv4-only boots. On hosts with an
+enabled WireGuard AppArmor profile it updates the confined hook's read
+permissions and tests the hook before staging GRUB. This runs even if GRUB
+already has the requested policy. Check mode skips profile loading and the
+confined test.
+
+The command stages
+`/etc/default/grub.d/zz-server-ipv6.cfg`, regenerates GRUB into a temporary
+file and checks syntax, kernel entries and boot flags before replacing the
+menu. Check mode previews the change without generating a menu. The
+command never reboots the server or changes live IPv6 settings.
+
+Reboot manually during a maintenance window, then run the checks below.
+
+```sh
+WG_SERVER=vpn make check-ssh
+WG_SERVER=vpn make server-ipv6-status
+WG_SERVER=vpn make vpn-check
+```
+
+Look for `booted_with_ipv6_disable` set to true, `ipv6_sockets` set to
+`disabled` and `grub_policy` set to `disabled`. A staged menu alone does
+not verify the running kernel. Check DNS and Internet access from a peer.
+
+**Recovery after an older IPv6 deployment.** If the WireGuard boot log shows
+a permission denial for `/sys/module/ipv6/parameters/disable`, rerun
+`WG_SERVER=vpn make server-ipv6-disable` with the updated project. After
+the confined check succeeds, run `sudo systemctl start wg-quick@wg0` on
+the server, then `sudo systemctl start wireguard-dnsfilter` if installed.
+Verify with `WG_SERVER=vpn make vpn-check`. A kernel already booted with
+`ipv6.disable=1` needs no further reboot for this repair.
+
+**Recovery.** Review IPv6 firewall rules before restoring IPv6. Run
+`WG_SERVER=vpn make server-ipv6-restore` and confirm with
+`server-ipv6-restore/vpn` to remove only this project’s drop-in and
+regenerate the menu. Before the first reboot this cancels the change.
+Otherwise reboot manually and verify again. If SSH fails, use the
+provider console to edit the GRUB entry for one boot, remove
+`ipv6.disable=1` from its Linux line, boot, then run the restore command.
+The bootloader policy is host-specific and must be reapplied separately
+after restoring a backup to a replacement gateway.
 
 ### Server Hardening
 The recommended installation includes the pinned `devsec.hardening` roles,
@@ -778,16 +1088,26 @@ With the SSH agent loaded and a VPN client connected and generating traffic, run
 make vpn-check
 ```
 
-`make vpn-debug` is an alias. Both use the normal inventory, verified SSH host keys
-and sudo access. The checks leave server configuration, firewall rules and services
-unchanged; Ansible transfers and removes a temporary diagnostic script. No server
-private keys, preshared keys or raw WireGuard configuration are printed.
+`make vpn-check` summarizes the selected server's health. It shows counts,
+selected passing checks and all warnings and failures with the available
+next steps. An idle client can trigger a handshake warning. Send traffic
+through the VPN and repeat the check. The firewall reachability warning
+reminds you to verify connectivity from a client.
 
-The report continues after failed checks, then returns a nonzero exit status if
-any required check failed. The final error repeats the specific `FAIL` findings;
-if the diagnostic crashes or cannot start, it shows the process output instead.
-The normal SSH `Shared connection ... closed.` message is omitted from that error.
-It includes:
+Use **WireGuard VPN → Show full VPN diagnostics**, `make vpn-debug` or
+`make vpn-check WG_VERBOSE=1` to see the full report. The verbose option
+also includes the build log and standard Ansible output. For example, save
+the full diagnostics with `make vpn-debug > vpn-debug.log`. Review the log
+before sharing it because it includes network addresses and firewall rules.
+
+Both modes use the inventory, verified SSH host keys and sudo access.
+Ansible transfers and removes a temporary script. It leaves server configuration,
+firewall rules and services unchanged. The script omits private keys, preshared
+keys and raw WireGuard configuration. The checks continue after failures and
+return a nonzero exit status if any required check fails. If the diagnostic
+crashes or cannot start, the error includes the available process output.
+
+The full report includes the following details.
 
 - Running kernel, WireGuard service and boot enablement; module information if `wg0` is missing.
 - Live interface state, address, MTU and listen port compared with `/etc/wireguard/wg0.conf`.
@@ -835,7 +1155,11 @@ To add, remove, list, or generate QR codes for VPN clients, use the following co
 ```shell
 make vpn-client-add
 ```
-The command will prompt you to enter the client name and protection mode. New names must contain 1-15
+The command prompts for a client name and protection mode. Enter at the
+mode prompt keeps an enrolled client’s protection mode. A new or removed
+client requires an explicit choice. Scripts can use `-e pqc_mode=keep`
+for re-exports. Key rotation still requires `-e pqc_mode=psk`.
+New names must contain 1-15
 letters, digits or `_.+=-` and start with a letter or digit. `wg0` is reserved for
 the server. Existing safe names, including longer names and names such as `sal.mac`,
 remain usable for removal, QR codes and repeat exports. Paths and shell syntax are rejected.
@@ -885,7 +1209,34 @@ For profiles already installed on devices, change their peer's `AllowedIPs` to
 ```shell
 make vpn-client-remove
 ```
-You will need to enter the client name that you want to remove.
+Enter the client name and confirm the exact `server/client` pair shown. Enter
+alone cancels. To check the selection before making a change, run
+
+```shell
+CLIENT_NAME=phone ./scripts/container vpn-client-remove --limit vpn --check
+```
+
+This validates the name and reads the DNS policy, then stops before installing
+helpers or revoking a peer. It does not confirm that the peer exists or can be
+removed. The gateway makes those checks during removal.
+
+For automation, pass confirmation for that pair only.
+
+```shell
+WG_SERVER=vpn CLIENT_NAME=phone WG_CONFIRM_REMOVE=vpn/phone make vpn-client-remove
+```
+
+Scripts invoking `./scripts/container playbook wireguard_client_remove.yml`
+directly also need `WG_CONFIRM_REMOVE`. The playbook compares it with the
+selected alias and effective client name, including any `-e client_name=...`
+override. A mismatched confirmation stops removal.
+
+If this device administers DNS, reassign access with `make dnsfilter-admin-setup`
+or [disable administration](#inventory-settings-and-revocation) first. Retry
+the removal after checking the new grant. The gateway deletes its own profile
+and exports. Local copies remain in the export directory.
+
+
 Removal reconciles the running peer configuration even when a previous attempt already
 removed the on-disk entry. Recovery files are deleted only after this succeeds, or
 after the helper confirms that `wg0` is stopped. Repeat the same command after an interruption.
@@ -928,6 +1279,7 @@ replace a deployment test on the intended server OS.
 
 ```shell
 make test
+make cli-test
 make recovery-test
 make syntax-check
 make deps-check
@@ -938,6 +1290,13 @@ These commands run as a non-root user with a read-only root filesystem, temporar
 home and scratch directories, dropped capabilities, resource limits and no runtime
 network access. They receive no inventory, SSH agent, host home directory or client
 exports. The initial image build still needs network access to fetch pinned artifacts.
+
+`make cli-test` runs the CLI subset of `make test`. It checks the original Make
+targets, interactive menus, scripted inputs, exact server selection, confirmation
+prompts, output formatting and exit codes. The tests use disposable inventories,
+a simulated container engine and local Ansible playbooks. You can also select
+**Project maintenance → Tests and checks → Test menu and scripted commands offline**.
+
 `recovery-test` runs the recovery subset of `make test`. It uses disposable
 directories and a separate gateway process to check that only verified backups
 are published. It also exercises truncated transfers,
@@ -1038,7 +1397,7 @@ It does not audit Debian packages or Ansible collection source. Hashes prevent u
 artifact substitution after locking; they do not establish that an upstream release
 is benign. Review version and hash changes before deploying them.
 
-`make osv-scan` runs OSV 2.7.0 from a digest-pinned image. It scans both complete
+`make osv-scan` runs OSV 2.7.1 from a digest-pinned image. It scans both complete
 Python locks without dependency resolution and separately exercises default recursive
 discovery of the dependency files, then scans the actual `runtime`, `dev` and
 `dnsfilter-runtime` images exported as Docker archives. The scanner gets read-only
@@ -1066,5 +1425,198 @@ must be reviewed independently. The native SSH fixture tests the actual role tem
 command execution, SFTP and host-key rejection against a disposable Debian server.
 The production VPS uses Debian's SSH server and security repositories, not this custom client.
 
-OSV does not audit Ansible role logic or the live VPS/kernel. See the
+This project scan excludes the deployed server. See the
 [current findings and remaining limitations](SECURITY-REVIEW.md).
+
+### Server security scans
+
+Open **Maintenance → Security scans**. The first three commands use the selected
+server, the verified SSH host key and the same SSH agent and administrator access
+as `make check-ssh`. The report viewer works without inventory or SSH access.
+
+| Command | Scope |
+|---|---|
+| `make server-security-scan` | Both server packages and running images |
+| `make server-osv-scan` | Installed Debian or Ubuntu packages |
+| `make podman-osv-scan` | Unique images used by running Podman containers |
+| `make security-reports` | Saved summaries, newest first |
+| `make security-critical` | Critical findings from the latest saved report for each server and scan type |
+
+Use `WG_SERVER=vpn` to select an alias, `WG_VERBOSE=1` for all findings,
+and `NO_COLOR=1` or `WG_PLAIN=1` for plain output. The default preview
+shows up to three advisory groups per target. For a group with many IDs,
+it shows one reference, preferring a distribution notice, and gives the
+number of additional IDs. The full list remains in `summary.json` and
+verbose output. The report viewer shows the latest summary for each server
+and scan type, followed by one-line entries for earlier runs. Use
+`make security-reports WG_VERBOSE=1` for the full history.
+
+#### Security overview and critical findings
+
+The overview at the top of each scan and saved summary counts unheld APT
+security updates and lists holds separately. It shows reboot status, changes
+across comparable targets and the number of running containers whose scanned
+image has any active findings. Multiple containers can share one image.
+Missing evidence is marked unknown or incomplete. Recommendations use the
+recorded scan data and never change the server.
+
+Both the overview and `make security-critical` use Ubuntu priority where
+known and OSV severity otherwise, including for older reports. A group that
+affects both the running and an inactive kernel counts once under the
+running kernel. Other critical findings include non-kernel packages and
+container images. The detailed scan still includes all OSV severities.
+
+Choose **Maintenance → Security scans → Review critical findings offline**
+or run `WG_SERVER=vpn make security-critical` for one saved server alias.
+Without a selection, the command shows all aliases. It reads the latest
+report for each scan type, including any errors. Running kernel findings
+appear first. Ubuntu links point to the CVE or security notice page. A
+group with multiple IDs shows one reference by default. Use
+`make security-critical WG_VERBOSE=1` for all matching versions and IDs.
+The viewer runs offline without inventory or SSH access.
+
+#### How to read the summary
+
+Each target counts an exact set of advisory IDs once across all installed
+versions, using the highest reported severity. Partially overlapping sets
+stay separate. One group can contain several CVEs. The package-version
+match count still includes each affected version. Unrated means OSV
+supplied no usable severity score.
+
+Ubuntu findings show the [Ubuntu priority](https://documentation.ubuntu.com/security/security-updates/osv/)
+separately from OSV severity. Each group uses the highest recorded Ubuntu
+priority. Verbose output includes individual priorities for grouped CVEs.
+An OSV fixed version indicates a published fix. For Ubuntu matches without
+one, the scanner looks up [Canonical OpenVEX statements](https://documentation.ubuntu.com/security/security-updates/vex/)
+for the release, source package and CVE. A needed fix indicates an affected
+package. Pending requires evidence of work in progress or publication pending.
+Deferred, ignored and awaiting evaluation have separate counts. Missing data
+stays unknown. Differing statuses in a group appear as mixed. Vendor status
+never suppresses an OSV finding.
+
+The preview favors groups with matching APT updates, then sources with
+security upgrades, listed vendor fixes and severity. Groups confined to
+inactive kernels appear last. An available update requires a trusted, unheld
+APT security candidate for the same installed source and version. Its source
+version must reach all listed fixes for that match under Debian version
+ordering. Held candidates, no matching update and unavailable indexes are
+shown separately. Other security upgrades on the same source can address
+unrelated issues. Check the index date and review package holds before acting.
+Podman images have no host APT assessment.
+
+Each target in `summary.json` retains per-version `counts` and `findings`.
+Ubuntu findings include `ubuntu`, and host matches with listed fixes include
+`apt_status`. The `remediation` summary counts unique groups, Ubuntu
+priorities and statuses, matching APT updates and inactive kernel findings.
+Host targets also include `kernel` and `apt`. Older reports retain their
+original evidence. Run a fresh scan for missing vendor metadata.
+
+#### Changes since the previous scan
+
+The controller selects the previous complete report with the same inventory
+alias and command. It skips interrupted, unreadable and incomplete scans.
+The host release must match. Images match by image ID first, then by the
+same set of owner and container names when an image has been replaced.
+Targets without a counterpart are excluded. Incomplete runs report no changes.
+
+Each comparison tracks an advisory ID on an ecosystem and package once,
+across all versions and OSV groups. Upgrading a package while the same
+advisory still applies leaves the pair unchanged. Resolved means the pair
+disappeared from the results. Changes in package inventory, advisory data or
+scanner coverage can also cause that. The preview shows up to three examples
+per direction. See `comparison` and each target’s `changes` in `summary.json`
+or use verbose output for the full lists. The offline viewer can also compare
+the latest legacy report without rewriting it.
+
+#### What the scan reads
+
+The controller sends a Python helper over SSH. It reads OS release information
+and queries dpkg for installed source package names and versions, including
+installed kernels. Multiple binaries built from the same source version count
+once. The controller reconstructs minimal dpkg records for OSV's native
+`os/dpkg` extractor. The scanner's image mode excludes kernel packages.
+The helper compares the running kernel release with installed image names
+and includes associated module and header sources. When flavors share a
+source version, the running release takes priority. An unmatched kernel
+leaves activation unknown. A system reboot marker prompts a review.
+Keep a working fallback kernel. No kernel packages are removed.
+
+The helper uses python3-apt in memory to read candidates and holds from
+existing indexes. It checks trusted Debian and Ubuntu security repositories
+for the installed release, including configured Ubuntu ESM channels, and
+accounts for a newer candidate superseding a security version. It displays
+the main security Release file timestamp when available. Cached indexes
+can be stale. Missing bindings or trusted indexes produce an explicit
+unavailable message. The scan never refreshes APT, resolves a complete
+upgrade transaction, or changes package state. It cannot verify live patches,
+third-party binary coverage or Ubuntu Pro entitlement.
+
+The helper lists running containers in the root Podman store and discovers
+rootless owners from live conmon processes. It queries each store as its owner
+and streams each distinct image ID over SSH with `podman save`. The label
+shows the owner UID and container name. Custom storage roots, other container
+runtimes and owners without visible conmon processes may escape discovery.
+Stopped containers, writable container changes, bind mounts and volumes are
+outside the image scan. A missing Podman installation or inaccessible detected
+store makes the image scan incomplete. Use the host-only command on servers
+without Podman.
+
+#### Resources and privacy
+
+No scanner installation, agent forwarding, service restart or automatic fix
+is involved. The scanner receives read-only inputs in a separate local container
+without the SSH agent, inventory, deployment secrets or container engine socket.
+OSV-Scanner 2.7.1 is pinned by digest in `Dockerfile`. Matching runs locally
+with `--offline`. Database refreshes need Internet access and reveal the
+requested ecosystems to the database host. The scanner does not submit
+individual package queries.
+
+For Ubuntu hosts, the controller checks the [public OSV archive](https://google.github.io/osv-scanner/usage/offline-mode/)
+over HTTPS and verifies the cached file against the published object checksum.
+It processes one advisory at a time and builds a smaller cache containing all
+affected package records for the selected Ubuntu release, including LTS variants.
+OSV performs version matching and severity analysis. The raw report contains
+the selected release's records. An empty release cache or failed refresh makes
+the scan incomplete. Debian hosts and image scans use OSV's built-in database
+refresh.
+
+For Ubuntu findings without listed fixes, the scanner also checks
+[Canonical’s bulk VEX archive](https://security-metadata.canonical.com/vex/)
+over HTTPS. It streams the archive locally and caches a release index keyed
+by the published ETag. Allow a few extra minutes on the first run or after
+a feed change. No package names or CVE queries are sent to Canonical.
+If this optional feed is unavailable, the report warns and retains OSV
+results and their exit status. The collector reads historical summaries
+through a read-only mount and passes only the selected comparison data to
+the scanner. The offline viewer never contacts the server or refreshes feeds.
+
+The local scanner has a 3 GiB memory limit. If a large scan still runs out of
+memory, check RAM on the controller and retry with a higher limit, for example
+`WG_OSV_MEMORY_GIB=6 make server-osv-scan`. This setting accepts whole GiB
+from 1 to 99 and leaves the server and other controller commands unchanged.
+
+Allow several minutes and several GiB on the controller. Image layers can contain
+sensitive build data. They are staged together in a private temporary directory
+under `TMPDIR` (default `/tmp`) and removed on normal exit. Use a private
+filesystem with space for all distinct image archives. After a power loss or
+forced termination, check for leftover `wireguard-image.*` directories.
+
+The controller keeps databases in `.container/security/databases/`. Each private
+`.container/security/reports/run.*/` directory holds `summary.json`, raw per-target
+JSON and scanner logs. Reports can be large and contain package versions and
+container names. Review them before sharing. Neither directory enters Git or
+the image build context.
+
+#### Results and automation
+
+For scripts use `./scripts/container server-security-scan --limit vpn`.
+A completed scan returns 0 for no active findings or 1 for findings. An
+incomplete scan returns 2, takes precedence over findings, and retains other
+available results. Check the report for failed inventory, image export, database
+or extraction steps. Launcher and build errors can also return nonzero without
+a report. Interactive Make targets (all three standard streams on a terminal)
+and the menu treat completed findings as a warning and exit successfully.
+The saved status remains 1. Redirected Make runs retain GNU Make’s normal
+recipe error handling, which returns 2 on a nonzero recipe exit. Use the
+direct launcher for exact scripted codes, including in a terminal.
+A missing summary indicates an interrupted or failed run.

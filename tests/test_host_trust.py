@@ -78,14 +78,14 @@ class HostTrustTests(unittest.TestCase):
                     self.verify(known_hosts, [answer], [("vpn", "192.0.2.1", 22, {})])
                 self.assertEqual(known_hosts.read_bytes(), original)
 
-    def test_later_host_mismatch_does_not_save_an_earlier_verified_host(self):
+    def test_selected_host_mismatch_preserves_every_host(self):
         with tempfile.TemporaryDirectory() as directory:
             known_hosts = Path(directory) / "known_hosts"
             original = f"192.0.2.1 {self.keys[0]}\n192.0.2.2 {self.keys[0]}\n".encode()
             known_hosts.write_bytes(original)
             endpoints = [("first", "192.0.2.1", 22, {}), ("second", "192.0.2.2", 22, {})]
-            with self.assertRaisesRegex(ValueError, "Fingerprint mismatch"):
-                self.verify(known_hosts, [self.console_lines[1], self.console_lines[0]], endpoints)
+            with patch.dict("os.environ", WG_SERVER="second"), self.assertRaisesRegex(ValueError, "Fingerprint mismatch"):
+                self.verify(known_hosts, [self.console_lines[0]], endpoints)
             self.assertEqual(known_hosts.read_bytes(), original)
 
 

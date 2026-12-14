@@ -41,6 +41,23 @@
     dnsfilter_admin_ip: "{{ dnsfilter_candidate_policy.get('dashboard', {}).get('admin', {}).get('allowed_clients', [''])[0].split('/')[0] }}"
     dnsfilter_build: "{{ not dnsfilter_update_only | default(false) and (not dnsfilter_existing_full or not dnsfilter_previous_files.results[1].stat.exists) }}"
 
+- name: Confirm removal or replacement of an existing HTTPS administrator
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/confirm_operation.yml"
+  vars:
+    current_admin: "{{ dnsfilter_saved_policy.get('dashboard', {}).get('admin', {}) }}"
+    next_admin: "{{ dnsfilter_candidate_policy.get('dashboard', {}).get('admin', {}) }}"
+    confirmation_action: "{{ 'dnsfilter-admin-setup' if next_admin.enabled | default(false) else 'dnsfilter-admin-disable' }}"
+    confirmation_effect: >-
+      Replace the HTTPS administrator grant for {{ current_admin.allowed_clients | join(', ') }}
+      at {{ current_admin.origin }} with {{ next_admin.allowed_clients | default([]) | join(', ') or 'no access' }}
+      {{ next_admin.origin | default('') }}.
+  when:
+    - current_admin.enabled | default(false)
+    - >-
+      not next_admin.enabled | default(false) or
+      current_admin.allowed_clients != next_admin.allowed_clients or
+      current_admin.origin != next_admin.origin
+
 - name: Stage the validated settings without rewriting unchanged YAML
   ansible.builtin.copy:
     content: "{{ dnsfilter_previous_config.content | b64decode if dnsfilter_candidate_policy == dnsfilter_saved_policy else dnsfilter_candidate_policy | to_nice_yaml }}"

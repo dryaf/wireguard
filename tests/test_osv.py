@@ -39,7 +39,7 @@ class OSVTests(unittest.TestCase):
             with self.subTest(status=scanner_status), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 (root / "scripts").mkdir()
-                for name in ("container", "osv_scan.sh"):
+                for name in ("container", "terminal.sh", "osv_scan.sh"):
                     shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
                 log = root / "calls.jsonl"
                 engine = root / "engine"

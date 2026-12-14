@@ -25,6 +25,14 @@ from wireguard import (
 from wireguard_firewall import OperationError, WireGuardFirewall, managed_policy, run_command
 
 
+def saved_dns_route(config):
+    """Only reuse recognized managed routes, never guess from an installed DNS unit."""
+    policy = managed_policy(config)
+    if not policy or (len(policy) == 3 and policy[2] != 1053):
+        raise OperationError("Unrecognized DNS route. Choose DNSFILTER=yes or DNSFILTER=no explicitly.")
+    return {"enabled": len(policy) == 3, "resolver": policy[0]}
+
+
 class WireGuardManager:
     def __init__(self, directory="/etc/wireguard", runner=run_command, lock_timeout=60):
         self.directory = Path(directory)
@@ -283,7 +291,7 @@ class WireGuardManager:
             atomic_write(path, "".join(f"{n}\n" for n in sorted(networks)))
 
     def add(self, name, profile_template, pqc_mode, rotate_psk=False, rosenpass_port=9999):
-        if pqc_mode not in ("psk", "rosenpass") or (rotate_psk and pqc_mode != "psk"):
+        if pqc_mode not in ("psk", "rosenpass", "keep") or (rotate_psk and pqc_mode != "psk"):
             raise OperationError("Choose psk or rosenpass. Static PSK rotation requires psk mode.")
         if not wireguard_safe_client_name(name):
             raise OperationError("Invalid or reserved client name")
@@ -299,6 +307,13 @@ class WireGuardManager:
             profile_path = self.directory / f"{name}.conf"
             profile = read_config(profile_path)
             lines, span = managed_block(config, name)
+            if pqc_mode == "keep":
+                if not span or profile is None:
+                    raise OperationError("Choose psk or rosenpass explicitly for a new or removed client.")
+                enrolled = validate_peers("".join(lines[span[0]:span[1]]))
+                if len(enrolled) != 1 or enrolled[0].name != name:
+                    raise OperationError("Cannot determine the enrolled protection mode")
+                pqc_mode = enrolled[0].mode
             others = "".join(lines[:span[0]] + lines[span[1]:]) if span else config
             occupied = wireguard_peer_networks(others) + self.pending_addresses(name)
             new_profile = profile is None
@@ -373,9 +388,9 @@ class WireGuardManager:
                 changed = atomic_write(profile_path, profile) or changed
             self.reconcile_rosenpass(peers)
             changed = self.archive(name) or changed
-            return {"changed": changed, "address": address, "archive": str(self.directory / f"{name}.zip")}
+            return {"changed": changed, "address": address, "mode": pqc_mode, "archive": str(self.directory / f"{name}.zip")}
 
-    def remove(self, name):
+    def remove(self, name, admin_network=None):
         if not wireguard_safe_client_name(name):
             raise OperationError("Invalid or reserved client name")
         with self.locked():
@@ -385,7 +400,13 @@ class WireGuardManager:
             public_key = self.profile_keys(profile)[1] if profile is not None else None
             lines, span = managed_block(config, name)
             if span:
-                peers = [part for part in sections("".join(lines[span[0]:span[1]])) if part["section"] == "peer"]
+                block = "".join(lines[span[0]:span[1]])
+                if admin_network and admin_network in wireguard_peer_networks(block):
+                    raise OperationError(
+                        "This client administers DNS. Reassign access with make dnsfilter-admin-setup "
+                        "or disable administration before removal. See Inventory settings and revocation in docs/OPERATIONS.md."
+                    )
+                peers = [part for part in sections(block) if part["section"] == "peer"]
                 if len(peers) != 1:
                     raise OperationError("Expected exactly one peer in the managed client block")
                 block_key = one_value(peers[0], "publickey")
@@ -559,7 +580,7 @@ def main():
     parser.add_argument("--directory", default="/etc/wireguard")
     commands = parser.add_subparsers(dest="operation", required=True)
     commands.add_parser("initialize-key")
-    commands.add_parser("validate")
+    commands.add_parser("validate").add_argument("--keep-dns", action="store_true")
     commands.add_parser("reload")
     commands.add_parser("reconcile-rosenpass")
     commands.add_parser("check-rosenpass-unit")
@@ -569,9 +590,10 @@ def main():
     commands.add_parser("qr").add_argument("name")
     remove = commands.add_parser("remove")
     remove.add_argument("name")
+    remove.add_argument("--admin-network")
     add = commands.add_parser("add")
     add.add_argument("name")
-    add.add_argument("--pqc-mode", choices=["psk", "rosenpass"], required=True)
+    add.add_argument("--pqc-mode", choices=["psk", "rosenpass", "keep"], required=True)
     add.add_argument("--rotate-psk", action="store_true")
     add.add_argument("--rosenpass-port", type=int, default=9999)
     add.add_argument("--profile-template", required=True)
@@ -595,8 +617,11 @@ def main():
             rosenpass.wait_ready(manager.run, int(read_config(manager.rp / "port")), args.pid)
             result = {"changed": False}
         elif args.operation == "validate":
-            peers = manager.validate_registry(read_config(manager.config_path) or "")
+            saved = read_config(manager.config_path)
+            peers = manager.validate_registry(saved or "")
             result = {"changed": False, "rosenpass_required": any(p.mode == "rosenpass" for p in peers)}
+            if args.keep_dns and saved is not None:
+                result["dns"] = saved_dns_route(saved)
         elif args.operation == "qr":
             result = manager.qr(args.name)
         elif args.operation == "audit":
@@ -606,7 +631,7 @@ def main():
         elif args.operation == "add":
             result = manager.add(args.name, args.profile_template, args.pqc_mode, args.rotate_psk, args.rosenpass_port)
         else:
-            result = manager.remove(args.name)
+            result = manager.remove(args.name, args.admin_network)
         result = dict(result, ok=True)
     except OperationError as error:
         result = {"ok": False, "error": str(error)}

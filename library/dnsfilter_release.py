@@ -199,11 +199,25 @@ def check_redirects(networks, runtime):
                                "Run make vpn-check and review the managed rules.") from error
 
 
-def service_state():
-    fields = run("systemctl", "show", NAME + ".service", "--property=FragmentPath,DropInPaths,ActiveState,SubState,NeedDaemonReload")
+def service_state(runtime):
+    fields = run("systemctl", "show", NAME + ".service", "--all",
+                 "--property=FragmentPath,DropInPaths,ActiveState,SubState,NeedDaemonReload")
     values = dict(line.split("=", 1) for line in fields.splitlines())
-    require(values.get("FragmentPath") == str(UNIT) and not values.get("DropInPaths"),
-            "Unexpected systemd unit or drop-in. Review systemctl cat wireguard-dnsfilter.")
+    require(values.get("FragmentPath") == str(UNIT),
+            f"Expected systemd to load {UNIT}. Review systemctl cat {NAME}.")
+    if values.get("DropInPaths") != "":
+        # Some full installations require wg0 before the dashboard can bind.
+        # Match the entire loaded list and file. A filename alone is insufficient.
+        override = UNIT.with_name(UNIT.name + ".d") / "dashboard.conf"
+        require("dashboard_addr" in runtime and values.get("DropInPaths") == str(override),
+                f"Unexpected systemd drop-in. Review systemctl cat {NAME}.")
+        directory = override.parent.lstat()
+        require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == os.geteuid()
+                and not directory.st_mode & 0o022, f"Unsafe systemd directory at {override.parent}.")
+        require(read(override) == b"[Unit]\nRequires=wg-quick@wg0.service\nAfter=wg-quick@wg0.service\n",
+                f"Unexpected settings in {override}. Review systemctl cat {NAME}.")
+        require(values.get("NeedDaemonReload") == "no",
+                f"Systemd has stale DNS settings. Review systemctl cat {NAME} before reloading.")
     return values
 
 
@@ -239,7 +253,7 @@ def verify(image, runtime):
             finally:
                 conn.close()
             run("podman", "exec", cid, "/dns-filter", "-checkDNS", "127.0.0.1:1053", timeout=12)
-            state = service_state()
+            state = service_state(runtime)
             require(state["ActiveState"] == "active" and state["SubState"] == "running"
                     and state["NeedDaemonReload"] == "no" and identity(image) == (cid, pid),
                     "DNS restarted during verification or systemd has a stale definition.")
@@ -362,7 +376,7 @@ def activate(unit, image, params, restore=None):
         os.replace(staged, UNIT)
     sync(UNIT.parent)
     run("systemctl", "daemon-reload")
-    if service_state()["ActiveState"] == "failed":
+    if service_state(params.get("runtime", {}))["ActiveState"] == "failed":
         run("systemctl", "reset-failed", NAME)
     run("systemctl", "restart", NAME, timeout=120)
     verify(image, params.get("runtime", {}))
@@ -462,7 +476,7 @@ def transaction(params, apply):
     require(digest(read(CONFIG)) == params["config_hash"], "DNS policy changed during review. Retry with the new policy.")
     unit = read(UNIT)
     current = unit_image(unit, params["unit"])
-    state = service_state()
+    state = service_state(runtime)
     installed = inspect_image(current)
     target, target_id, candidate, message = select_candidate(params, installed, pending)
     if state["ActiveState"] == "active" or RECEIPT.exists():

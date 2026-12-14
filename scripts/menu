@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# Keep browsing local. Only a selected action runs its existing Make target.
+set -u
+source ./scripts/terminal.sh || exit 1
+
+if [[ ${1:-} == help ]]; then
+    shift
+    exec awk -v heading="$ui_heading" -v info="$ui_info" -v reset="$ui_reset" '
+        BEGIN {
+            FS = ":.*## "
+            print heading "Usage: make COMMAND [WG_SERVER=alias] [WG_VERBOSE=1] [WG_PLAIN=1]" reset
+            print "Set NO_COLOR=1 or WG_PLAIN=1 for plain text.\n"
+        }
+        /^[a-zA-Z0-9_-]+:.*## / {printf "  %s%-28s%s %s\n", info, $1, reset, $2}
+    ' "$@"
+fi
+cancel_status=0
+if [[ ${1:-} == setup ]]; then cancel_status=1; fi
+if [[ ! -t 0 || ! -t 1 ]]; then
+    if [[ ${1:-} == setup ]]; then
+        printf 'Run make setup in a terminal. For scripted installs, use the individual Make targets.\n' >&2
+        exit 1
+    fi
+    exec make --no-print-directory help
+fi
+
+# Nested makes must honor a server switch and ask for fresh interactive input.
+unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKELEVEL MAKEOVERRIDES
+unset CLIENT_NAME WG_CONFIRM WG_CONFIRM_REMOVE DNSFILTER DNSFILTER_MODE DNS_SERVER WG_MENU_ENDPOINT
+export WG_MENU=1
+route=home
+title=SERVER
+shortcuts=false
+
+section() { printf '\n%s  %s%s\n' "${2:-$ui_heading}" "$1" "$ui_reset"; }
+
+item() {
+    local kind=$1 target=$2 label=$3
+    count=$((count + 1))
+    kinds[count]=$kind
+    targets[count]=$target
+    labels[count]=$label
+    warnings[count]=${4:-}
+    printf '  %s%2d%s  %s' "$ui_info" "$count" "$ui_reset" "$label"
+    if [[ $kind == page ]]; then
+        printf '  %s>%s' "$ui_info" "$ui_reset"
+    elif [[ $shortcuts == true ]]; then
+        printf '  (make %s)' "$target"
+    fi
+    printf '\n'
+}
+
+page() { item page "$@"; }
+action() { item server "$@"; }
+change() { item server "$1" "$2" "${3:-$2}"; }
+local_action() { item local "$@"; }
+firewall() { change vpn-firewall-setup 'Configure the VPN firewall' 'Replace managed firewall rules and deny other incoming traffic'; }
+hardening() { change server-hardening 'Harden the server' 'Restrict SSH and remove saved iptables rules (keep the provider console open)'; }
+vpn_setup() { change vpn-server-setup 'Configure WireGuard and DNS' 'Apply VPN settings'; }
+
+render() {
+    count=0
+    printf '\n  %s%s%s    |    Selected server: %s' "$ui_heading" "$title" "$ui_reset" "${WG_SERVER:-not selected}"
+    if [[ -n ${WG_SERVER:-} ]]; then printf ' (%s)' "${WG_MENU_ENDPOINT:-not checked}"; fi
+    printf '\n'
+    case ${route##*/} in
+        home)
+            section 'GETTING STARTED'
+            page setup 'Set up a new server'
+            action vpn-check 'Check server health'
+            section MANAGEMENT
+            page vpn 'WireGuard VPN'
+            page clients 'VPN clients'
+            page dns 'DNS filtering'
+            page security 'Firewall and security'
+            page certs 'Certificates'
+            page backups 'Backup and recovery'
+            section MAINTENANCE
+            page updates 'System updates'
+            page logs 'Logs and monitoring'
+            page project 'Project maintenance'
+            page scans 'Security scans'
+            ;;
+        setup)
+            item wizard setup 'Guided installation'
+            section 'INDIVIDUAL STEPS'
+            local_action init 'Create the inventory'
+            local_action server-list 'List servers and SSH addresses'
+            action trust-host 'Verify and save the SSH host key'
+            action check-ssh 'Check SSH and administrator access'
+            firewall
+            vpn_setup
+            hardening
+            action check-auto-upgrades 'Check automatic updates'
+            action vpn-check 'Check server health'
+            ;;
+        vpn)
+            action vpn-server-status 'Show VPN status'
+            action vpn-check 'Check server health'
+            vpn_setup
+            page clients 'VPN clients'
+            action vpn-monitor 'Follow VPN and DNS logs'
+            action vpn-debug 'Show full VPN diagnostics'
+            ;;
+        clients)
+            action vpn-client-list 'List clients'
+            action vpn-client-add 'Add or re-export a client'
+            action vpn-client-qrcode 'Export a private QR code'
+            action vpn-client-remove 'Revoke a client'
+            ;;
+        dns)
+            action dnsfilter-status 'Show DNS status and counters'
+            page filters 'Filter categories'
+            page resolvers 'Encrypted DNS protection'
+            action dnsfilter-admin-setup 'Set up HTTPS administration'
+            page certs 'Certificates'
+            page releases 'DNS filter updates'
+            action dnsfilter-logs 'Show recent DNS logs'
+            action dnsfilter-monitor 'Follow DNS logs'
+            ;;
+        filters)
+            section 'Changes affect all VPN clients. Upstream policies may overlap.'
+            change dnsfilter-enable-ads 'Enable ad filtering'
+            change dnsfilter-disable-ads 'Disable ad filtering'
+            change dnsfilter-enable-malware 'Enable malware filtering'
+            change dnsfilter-disable-malware 'Disable malware filtering'
+            change dnsfilter-enable-porn 'Enable adult-content filtering'
+            change dnsfilter-disable-porn 'Disable adult-content filtering'
+            ;;
+        resolvers)
+            change dnsfilter-update-resolvers 'Refresh the encrypted resolver list' 'Install the updated resolver list'
+            change dnsfilter-rollback-resolvers 'Roll back the resolver list' 'Restore the previous resolver list'
+            ;;
+        releases)
+            action dnsfilter-check-update 'Check for an update'
+            change dnsfilter-upgrade 'Upgrade the DNS filter'
+            change dnsfilter-rollback 'Roll back the DNS filter' 'Restore the previous image and overwrite SQLite with its snapshot'
+            ;;
+        security)
+            firewall
+            hardening
+            action check-ssh 'Check SSH and administrator access'
+            action trust-host 'Verify and save the SSH host key'
+            change clean_known_hosts 'Forget the saved SSH host key' 'Remove saved SSH trust'
+            page resolvers 'Encrypted DNS protection'
+            action server-ipv6-status 'Check kernel IPv6 status'
+            change server-ipv6-disable 'Disable IPv6 at next boot' 'Disable all kernel IPv6 including ::1 at next boot (verify IPv4 access and keep the provider console open)'
+            change server-ipv6-restore 'Restore IPv6 boot defaults' 'Remove the managed IPv6 restriction at next boot (review IPv6 firewall rules first)'
+            ;;
+        certs)
+            action dnsfilter-admin-setup 'Set up HTTPS administration'
+            action dnsfilter-renewal-setup 'Set up INWX renewal on this computer'
+            action dnsfilter-renew 'Check and renew from this computer'
+            action dnsfilter-renewal-disable 'Disable renewal and remove saved INWX credentials'
+            ;;
+        backups)
+            action server-backup 'Create an encrypted backup'
+            local_action server-backup-verify 'Verify a backup offline'
+            action server-restore 'Restore a backup or resume recovery'
+            local_action recovery-test 'Rehearse recovery locally'
+            ;;
+        scans)
+            action server-security-scan 'Scan server packages and running Podman images'
+            action server-osv-scan 'Scan server packages'
+            action podman-osv-scan 'Scan running Podman images'
+            local_action security-reports 'View previous scan reports'
+            local_action security-critical 'Review critical findings offline'
+            ;;
+        updates)
+            action check-auto-upgrades 'Check automatic updates'
+            change enable-auto-upgrades 'Enable automatic updates' 'Enable daily updates'
+            change disable-auto-upgrades 'Disable automatic updates' 'Disable daily updates'
+            ;;
+        logs)
+            action vpn-monitor 'Follow VPN and DNS logs'
+            action dnsfilter-logs 'Show recent DNS logs'
+            action dnsfilter-monitor 'Follow DNS logs'
+            ;;
+        project)
+            local_action build 'Build the controller image'
+            page tests 'Tests and checks'
+            page dependencies 'Dependencies and audits'
+            ;;
+        tests)
+            local_action test 'Run regression tests'
+            local_action syntax-check 'Check playbook syntax'
+            local_action dnsfilter-test 'Test DNS filtering'
+            local_action recovery-test 'Rehearse recovery locally'
+            local_action firewall-test 'Test firewall recovery'
+            local_action integration-test 'Run native integration tests'
+            local_action cli-test 'Test menu and scripted commands offline'
+            ;;
+        dependencies)
+            local_action deps-check 'Check dependency locks'
+            local_action deps-lock 'Regenerate dependency locks' 'Rewrite local dependency locks'
+            local_action audit 'Audit Python dependencies'
+            local_action osv-scan 'Scan dependencies and images with OSV'
+            ;;
+    esac
+    if [[ $shortcuts == true ]]; then
+        printf '\n  Enter a number to open a submenu (>) or run a command.\n'
+        printf '  Server selection lasts until you quit. Run make help for all commands.\n'
+    fi
+    printf '\n  '
+    if [[ $route != home ]]; then printf 'b Back    '; fi
+    printf 's Select server    h Help / shortcuts    q Quit\n'
+}
+
+# Compare as text so input is never evaluated as a Bash array subscript.
+read_choice() {
+    local answer i
+    while true; do
+        read -r -p '  Choose: ' answer || exit "$cancel_status"
+        case $answer in
+            q|Q) exit "$cancel_status" ;;
+            b|B) if [[ $1 != home ]]; then choice=back; return; fi ;;
+            s|S) choice=server; return ;;
+            h|H) choice=help; return ;;
+        esac
+        for ((i=1; i<=$2; i++)); do
+            if [[ $answer == "$i" ]]; then choice=$i; return; fi
+        done
+        ui_line "$ui_warn" "  Enter a number from 1 to $2 or a listed key."
+    done
+}
+
+# The offline controller shares its picker with direct commands. Only commit
+# a new selection after a complete response, so cancellation keeps the old one.
+select_server() {
+    local selection status alias endpoint
+    if [[ $# == 0 && -n ${WG_MENU_ENDPOINT:-} ]]; then return 0; fi
+    ui_line "$ui_info" $'\n  Reading inventory...'
+    selection=$(./scripts/container menu-select "$@")
+    status=$?
+    if [[ $status == 10 ]]; then exit "$cancel_status"; fi
+    if [[ $status != 0 ]]; then return 1; fi
+    IFS=$'\t' read -r alias endpoint <<< "$selection"
+    if [[ $selection == *$'\n'* || ! $alias =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ || -z $endpoint ]]; then
+        ui_line "$ui_error" '  Could not read the selected server.' >&2
+        return 1
+    fi
+    export WG_SERVER=$alias WG_MENU_ENDPOINT=$endpoint
+}
+
+confirm_action() {
+    local answer
+    if [[ -n ${2:-} ]]; then
+        ui_line "$ui_warn" "  $1."
+        read -r -p "  Type $2 to confirm or press Enter to cancel: " answer || exit "$cancel_status"
+        if [[ $answer == "$2" ]]; then return 0; fi
+        ui_line "$ui_warn" '  Cancelled.'
+        return 1
+    fi
+    read -r -p "${ui_warn}  $1? [y/N]${ui_reset} " answer || exit "$cancel_status"
+    case $answer in
+        y|Y|yes|Yes|YES) return 0 ;;
+        q|Q) exit "$cancel_status" ;;
+        *) ui_line "$ui_warn" '  Cancelled.'; return 1 ;;
+    esac
+}
+
+run_target() {
+    local target=$1 on=$2
+    # Export an approval only for the command the operator just confirmed.
+    if [[ -n ${3:-} ]]; then local -x WG_CONFIRM=$3; fi
+    printf '\n%s  Running make %s%s%s\n' "$ui_info" "$target" "$on" "$ui_reset"
+    case $target in
+        *-monitor) printf '  Press Ctrl-C to stop following logs.\n' ;;
+    esac
+    printf '\n'
+    # A separate foreground process group keeps Ctrl-C away from the outer
+    # make. Convert SIGINT to a status so Bash can resume the menu.
+    local status started=$SECONDS elapsed color result
+    set -m
+    (set +m; trap 'exit 130' INT; make --no-print-directory "$target")
+    status=$?
+    set +m
+    elapsed=$((SECONDS - started))
+    case $status in
+        0) color=$ui_ok; result="Completed make $target$on" ;;
+        130) color=$ui_warn; result="Interrupted make $target$on" ;;
+        *) color=$ui_error; result="make $target$on failed" ;;
+    esac
+    printf '\n%s  %s after %dm %02ds.%s\n' "$color" "$result" "$((elapsed / 60))" "$((elapsed % 60))" "$ui_reset" >&2
+    return "$status"
+}
+
+pause_menu() {
+    local answer
+    read -r -p '  Enter to return or q to quit: ' answer || exit 0
+    if [[ $answer == q || $answer == Q ]]; then exit 0; fi
+}
+
+run_action() {
+    local target=${targets[choice]} warning=${warnings[choice]} on=''
+    if [[ ${kinds[choice]} == server ]]; then
+        select_server || return
+        on=" on $WG_SERVER ($WG_MENU_ENDPOINT)"
+    fi
+    local approval=''
+    if [[ -n $warning ]]; then
+        case $target in
+            clean_known_hosts|dnsfilter-rollback|dnsfilter-rollback-resolvers|server-hardening|server-ipv6-disable|server-ipv6-restore|vpn-firewall-setup)
+                approval="$target/$WG_SERVER" ;;
+        esac
+        confirm_action "$warning$on" "$approval" || return
+    fi
+    if run_target "$target" "$on" "$approval" && [[ $target == init ]]; then unset WG_SERVER WG_MENU_ENDPOINT; fi
+    pause_menu
+}
+
+source ./scripts/install_wizard || exit 1
+if [[ ${1:-} == setup ]]; then
+    install_wizard
+    exit $?
+fi
+
+while true; do
+    render
+    read_choice "$route" "$count"
+    case $choice in
+        back) route=${route%/*}; title=${title% / *} ;;
+        help) if [[ $shortcuts == true ]]; then shortcuts=false; else shortcuts=true; fi ;;
+        server) select_server --switch ;;
+        *)
+            if [[ ${kinds[choice]} == wizard ]]; then
+                install_wizard
+                pause_menu
+            elif [[ ${kinds[choice]} == page ]]; then
+                route="$route/${targets[choice]}"
+                title="$title / ${labels[choice]}"
+            else
+                run_action
+            fi
+            ;;
+    esac
+done

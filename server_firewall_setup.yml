@@ -2,13 +2,18 @@
 - hosts: servers
   become: yes
   vars:
-    # Default WireGuard port, matches other playbooks
-    wireguard_port: 51820
     # Use the inventory ssh port or default to 22
     ssh_port: "{{ ansible_port | default(22) }}"
 
   pre_tasks:
     - ansible.builtin.import_tasks: tasks/validate_restore_target.yml
+    - name: Confirm vpn-firewall-setup before applying changes
+      ansible.builtin.include_tasks: tasks/confirm_operation.yml
+      vars:
+        confirmation_action: vpn-firewall-setup
+        confirmation_effect: "Replace managed firewall rules and deny other incoming traffic. Connections may be interrupted."
+
+    - ansible.builtin.import_tasks: tasks/load_wireguard_settings.yml
 
   tasks:
     - name: Install UFW

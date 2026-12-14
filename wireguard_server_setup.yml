@@ -2,18 +2,18 @@
 - hosts: servers
   become: yes
   gather_facts: yes
-  vars:
-    wireguard_address: '10.99.0.1/24'
-    wireguard_port: 51820
-    wireguard_mtu: 1280
-    dns_server: '1.1.1.1'
-    dnsfilter_enabled: false
-
   pre_tasks:
     - ansible.builtin.import_tasks: tasks/validate_restore_target.yml
+    - ansible.builtin.import_tasks: tasks/load_wireguard_settings.yml
+
+    - name: Keep managed DNS unless a new route was requested
+      ansible.builtin.set_fact:
+        wireguard_keep_dns: "{{ wireguard_keep_dns | default(dnsfilter_enabled is not defined and dns_server is not defined) }}"
+        dnsfilter_enabled: "{{ dnsfilter_enabled | default(false) }}"
+        dns_server: "{{ dns_server | default('1.1.1.1') }}"
 
   tasks:
-    - name: Validate platform and server settings
+    - name: Validate platform and server settings before installing helpers
       ansible.builtin.import_tasks: tasks/validate_server_inputs.yml
 
     - name: Install transaction helper
@@ -21,7 +21,9 @@
 
     - name: Validate the persisted peer registry before VPN deployment
       ansible.builtin.command:
-        argv: ["{{ ansible_facts.python.executable }}", /usr/local/lib/wireguard-manager/wireguard_manager.py, validate]
+        argv: >-
+          {{ [ansible_facts.python.executable, '/usr/local/lib/wireguard-manager/wireguard_manager.py', 'validate']
+             + (['--keep-dns'] if wireguard_keep_dns or wireguard_keep_resolver | default(false) else []) }}
       register: wireguard_policy
       changed_when: false
       failed_when: false
@@ -30,7 +32,35 @@
     - name: Require an explicit mode and a private 256-bit key for every peer
       ansible.builtin.assert:
         that: wireguard_policy.rc == 0
-        fail_msg: Run wireguard_disable_insecure_clients.yml --check and migrate peers before setup.
+        fail_msg: >-
+          {{ (wireguard_policy.stdout | default('{}', true) | from_json).error
+             | default('Check the peer registry with wireguard_disable_insecure_clients.yml --check before setup.') }}
+
+    - name: Preserve the DNS route from the existing managed WireGuard configuration
+      ansible.builtin.set_fact:
+        dnsfilter_enabled: "{{ saved_dns.enabled }}"
+        dns_server: "{{ saved_dns.resolver }}"
+      vars:
+        saved_dns: "{{ (wireguard_policy.stdout | from_json).dns }}"
+      when:
+        - wireguard_keep_dns | default(false)
+        - (wireguard_policy.stdout | from_json).dns is defined
+
+    - name: Reuse the external resolver when no replacement was supplied
+      ansible.builtin.set_fact:
+        dns_server: "{{ saved_dns.resolver }}"
+      vars:
+        saved_dns: "{{ (wireguard_policy.stdout | from_json).get('dns', {}) }}"
+      when:
+        - wireguard_keep_resolver | default(false)
+        - saved_dns.enabled is defined and not saved_dns.enabled
+
+    - name: Validate the effective DNS settings
+      ansible.builtin.import_tasks: tasks/validate_dnsfilter_inputs.yml
+
+    - name: Report the effective DNS route before setup
+      ansible.builtin.debug:
+        msg: "{{ 'VPN DNS filtering enabled' if dnsfilter_enabled else 'External DNS resolver ' ~ dns_server }}"
 
     - name: Update and Upgrade all packages
       ansible.builtin.apt:
@@ -143,7 +173,9 @@
 
   handlers:
     - name: Restart unattended-upgrades
-      when: wireguard_restore_updates | default(true)
+      when:
+        - not wireguard_previously_configured or wireguard_restore_updates is defined
+        - wireguard_restore_updates | default(true)
       systemd:
         name: unattended-upgrades
         state: restarted

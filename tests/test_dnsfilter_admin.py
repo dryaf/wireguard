@@ -72,6 +72,42 @@ class GuidedAdminTests(unittest.TestCase):
         self.assertEqual(len(files), 1)
         self.assertFalse(files[0].exists())
 
+    def test_enter_reuses_installed_grant_certificate_and_password(self):
+        saved = {"enabled": True, "origin": "https://admin.example.test:18443", "allowed_clients": ["10.44.0.4/32"]}
+        settings = {}
+
+        def execute(argv, **kwargs):
+            if argv[0] == "ansible-playbook":
+                settings.update(json.loads(Path(argv[-1][1:]).read_text()))
+            out = ""
+            if "-checkConfig" in argv[-1]:
+                out = '{"dashboard_addr":"10.44.0.1:18081","database_path":"fixture"}'
+            if "config.yml" in argv[-1]:
+                out = json.dumps({"dashboard": {"admin": saved}})
+            if "allowed-ips" in argv[-1]:
+                out = "key 10.44.0.4/32"
+            return subprocess.CompletedProcess(argv, 0, stdout=out)
+
+        server = ("vpn", "192.0.2.1", 22, {"ansible_user": "root"})
+        with patch.object(admin.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value=""), \
+                patch.object(admin.getpass, "getpass", return_value=""), patch.object(admin.subprocess, "run", execute):
+            admin.configure(server, lambda _: ["ssh"], "fixture")
+        self.assertEqual(settings["dnsfilter_admin_hostname"], "admin.example.test")
+        self.assertEqual(settings["dnsfilter_admin_peer"], "10.44.0.4")
+        self.assertEqual(settings["dnsfilter_admin_source"], "installed")
+        self.assertEqual(settings["dnsfilter_new_hash"], "")
+
+    def test_reassigning_the_administrator_stops_before_certificate_or_password_changes(self):
+        server = ("vpn", "192.0.2.1", 22, {"ansible_user": "root"})
+        report = '{"dashboard_addr":"10.44.0.1:18081","database_path":"fixture"}'
+        with patch.object(admin.sys.stdin, "isatty", return_value=True), \
+                patch.object(admin, "installed_admin", return_value=("admin.example.test", "10.44.0.4")), \
+                patch.object(admin.subprocess, "run", side_effect=[Mock(stdout=report), Mock(stdout="key 10.44.0.5/32")]), \
+                patch.object(admin, "certificate") as certificate, patch("builtins.input", side_effect=["", "10.44.0.5", "yes"]):
+            with self.assertRaisesRegex(ValueError, "dnsfilter-admin-setup/vpn"):
+                admin.configure(server, lambda _: ["ssh"], "fixture")
+            certificate.assert_not_called()
+
     def test_missing_certificate_offers_dns_challenge_without_opening_ports(self):
         remote = Mock(return_value=subprocess.CompletedProcess([], 1))
         with patch("builtins.input", return_value="no"), self.assertRaisesRegex(ValueError, "cancelled"):

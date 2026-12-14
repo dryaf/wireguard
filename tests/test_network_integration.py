@@ -405,8 +405,11 @@ sys.exit(result.returncode)
         inventory.write_text("[servers]\nfixture ansible_connection=local\n")
         audit = ["ansible-playbook", "-i", str(inventory), "wireguard_disable_insecure_clients.yml"]
         for check in (True, False):
-            result = run_command(audit + (["--check"] if check else []))
-            assert legacy in result
+            # A full playbook stages multiple helpers and can exceed the
+            # 30-second limit for individual firewall commands in an emulated VM.
+            command = audit + ["--check"] if check else ["env", "WG_CONFIRM=revoke-insecure/fixture", *audit]
+            result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=300)
+            assert legacy in result.stdout
             assert (legacy in manager.live_psks()) == check
             assert (legacy in config.read_text()) == check
             assert manager.live_psks()[public] in static_config

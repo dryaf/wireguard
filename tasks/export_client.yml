@@ -36,4 +36,4 @@
 
 - name: Display local archive path
   debug:
-    msg: "Client archive: {{ playbook_dir }}/clients/{{ inventory_hostname }}/{{ client_name }}.{{ export_extension }}"
+    msg: "Client export: {{ lookup('ansible.builtin.env', 'WG_CLIENTS_DIR', default=playbook_dir ~ '/clients') }}/{{ inventory_hostname }}/{{ client_name }}.{{ export_extension }}"

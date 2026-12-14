@@ -79,11 +79,15 @@
   changed_when: false
   check_mode: false
 
+- name: Evaluate DNS service health
+  ansible.builtin.set_fact:
+    dnsfilter_healthy: "{{ ansible_facts.services.get('wireguard-dnsfilter.service', {}).get('state') == 'running' and dnsfilter_status_health.status | default(-1) == 200 and dnsfilter_status_health.content | default('') | trim == 'OK' }}"
+
 - name: Report DNS filter status
   ansible.builtin.debug:
     msg:
       service: "{{ ansible_facts.services.get('wireguard-dnsfilter.service', {'state': 'not installed'}) }}"
-      healthy: "{{ ansible_facts.services.get('wireguard-dnsfilter.service', {}).get('state') == 'running' and dnsfilter_status_health.status | default(-1) == 200 and dnsfilter_status_health.content | default('') | trim == 'OK' }}"
+      healthy: "{{ dnsfilter_healthy }}"
       mode: "{{ 'full' if dnsfilter_status_policy.get('database', {}).get('enabled', false) else 'lightweight' }}"
       dashboard: "{{ 'http://' ~ dnsfilter_status_policy.dashboard.listen_addr ~ '/' if dnsfilter_status_policy.get('dashboard', {}).get('enabled', false) else 'off' }}"
       administration: "{{ dnsfilter_status_policy.get('dashboard', {}).get('admin', {}).get('origin', 'off') }}"
@@ -102,7 +106,14 @@
       vpn_dns_redirect_rules: "{{ dnsfilter_status_routes.stdout_lines | default([]) | select('search', 'wireguard-manager:wg0') | select('search', ':1053') | list if dnsfilter_status_routes.rc == 0 else ['unavailable'] }}"
       vpn_encrypted_dns_restrictions: "{{ 'TCP/UDP 853 and known resolver IPs on TCP/UDP 443' if dnsfilter_egress_check.rc | default(1) == 0 else 'unverified or inactive, check make vpn-check' }}"
       notes:
+        - 'certificate_renewal_timer reports the legacy gateway timer. For controller renewal check systemctl --user status dnsfilter-renew-{{ inventory_hostname }}.timer on your computer.'
         - 'An empty redirect list means this output does not confirm that VPN clients use the filter.'
         - 'Cloudflare adult filtering also blocks malware. AdGuard can also block unsafe domains; disabling one flag does not override another upstream policy.'
         - 'In-memory counters reset on restart. Check confirmed_blocks_total and inferred_blocks_total for filter decisions.'
         - 'v1.0.0 omits per-client block logs. Compare counters and test UDP/TCP from a connected peer.'
+
+- name: Fail after reporting an unhealthy DNS service
+  ansible.builtin.assert:
+    that: dnsfilter_healthy
+    quiet: true
+    fail_msg: DNS filtering is unhealthy. Run make dnsfilter-logs and make vpn-check on this server.

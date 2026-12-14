@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 
+from cli_output import notice, progress
 from dnsfilter_admin import install_renewal
-from gateway import gateway_command
+from gateway import endpoint, gateway_command
 import server_state as state
 
 PLAYBOOKS = {"firewall": "server_firewall_setup.yml", "hardening": "server_hardening.yml",
@@ -27,7 +29,7 @@ def run_steps(proc, plain, execute):
             if action == "complete":
                 return
             if action == "choose":
-                harden = input("Apply project OS hardening, key-only SSH and Fail2Ban too? [y/N]: ")
+                harden = input("Apply OS hardening, key-only SSH and Fail2Ban, removing saved iptables rules? [y/N]: ")
                 proc.stdin.write(b"hardening\n" if harden.strip().lower() in ("y", "yes") else b"firewall\n")
             elif action == "upload":
                 print("Transferring verified state to the replacement gateway.", flush=True)
@@ -41,23 +43,32 @@ def run_steps(proc, plain, execute):
 
 
 def recover(server, ssh_command, inventory, plain, settings, renewal):
-    name, host, port, _ = server
-    print(f"Restore or resume VPN, peer access and DNS state on {name} ({host}:{port}).\n"
-          "Use a fresh server with console access. Recovery enables UFW and applies server setup.\n"
-          "Retire the original gateway first. Peers revoked since this backup will regain access.")
+    name = server[0]
+    notice(f"Restore or resume VPN, peer access and DNS state on {name} ({endpoint(server)}).\n"
+           "Use a fresh server with console access. Recovery enables UFW and applies server setup.\n"
+           "Retire the original gateway first. Peers revoked since this backup will regain access.", "warning")
     if input(f"Type RESTORE {name} to proceed: ") != f"RESTORE {name}":
         raise ValueError("Restore cancelled")
 
     def execute(action):
         if action == "renewal":
             if renewal and settings["dnsfilter_enabled"]:
+                progress(f"Restoring automatic certificate renewal on {name}…")
                 install_renewal(name, inventory)
                 subprocess.run(gateway_command(server, ssh_command, "systemctl", "enable", "--now",
                                                "wireguard-dnsfilter-renew.timer"), check=True)
         else:
+            # The operator already typed RESTORE for this host and chose whether to harden it.
+            env = os.environ.copy()
+            env.pop("WG_CONFIRM", None)
+            if action in ("hardening", "firewall"):
+                target = "server-hardening" if action == "hardening" else "vpn-firewall-setup"
+                env["WG_CONFIRM"] = f"{target}/{name}"
+            progress(f"Recovery on {name} · running {PLAYBOOKS[action]}…")
             subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS[action], "--limit", name,
-                            "--extra-vars", json.dumps(dict(settings, wireguard_restore_target=name))], check=True)
+                            "--extra-vars", json.dumps(dict(settings, wireguard_restore_target=name))], check=True, env=env)
 
+    progress(f"Checking recovery state on {name}…")
     size = plain.seek(0, 2)
     plain.seek(0)
     digest = hashlib.file_digest(plain, "sha256").hexdigest()
@@ -69,6 +80,7 @@ def recover(server, ssh_command, inventory, plain, settings, renewal):
         if proc.returncode:
             raise subprocess.CalledProcessError(proc.returncode, "gateway recovery")
     except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
-        print("Recovery did not finish. Resolve the reported error and rerun make server-restore with the same backup.")
+        notice("Recovery did not finish. Resolve the reported error and rerun make server-restore with the same backup.",
+               "error")
         raise
     print("Check client endpoints, VPN connectivity, administrator access and revocations before use.")

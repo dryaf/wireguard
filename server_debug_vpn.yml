@@ -3,17 +3,19 @@
   hosts: servers
   become: true
   gather_facts: false
+  vars:
+    vpn_summary: "{{ lookup('ansible.builtin.env', 'WG_VPN_SUMMARY') == '1' }}"
   tasks:
     - name: Collect server diagnostics without changing configuration or services
       ansible.builtin.script:
-        cmd: files/wireguard_diagnostics.py
+        cmd: "files/wireguard_diagnostics.py{{ ' --summary' if vpn_summary else '' }}"
         executable: /usr/bin/python3
       register: vpn_diagnostics
       changed_when: false
       failed_when: false
       check_mode: false
 
-    - name: Display the complete report, including checks after a failure
+    - name: Display diagnostic findings, including checks after a failure
       ansible.builtin.debug:
         msg: "{{ vpn_diagnostics.stdout_lines | default([]) }}"
 
@@ -27,7 +29,9 @@
         that: vpn_diagnostics.rc | default(1) == 0
         fail_msg: |-
           VPN checks failed (diagnostic exit code {{ vpn_diagnostics.rc | default('unavailable') }}).
-          {% if vpn_failed_checks | length > 0 %}
+          {% if vpn_failed_checks | length > 0 and vpn_summary | default(false) %}
+          Review the failed checks above.
+          {% elif vpn_failed_checks | length > 0 %}
           {{ vpn_failed_checks | join('\n') }}
           Review the corresponding Next hints in the complete report above.
           {% else %}

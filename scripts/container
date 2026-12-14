@@ -5,10 +5,11 @@ umask 077
 
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$project_root"
+source ./scripts/terminal.sh
 operation=${1:?Usage: scripts/container COMMAND [ARGS...]}
 shift
 
-fail() { printf '%s\n' "$*" >&2; exit 1; }
+fail() { ui_line "$ui_error" "$*" >&2; exit 1; }
 
 if [[ -n ${CONTAINER_ENGINE:-} ]]; then
     engine=$CONTAINER_ENGINE
@@ -20,7 +21,11 @@ else
     fail 'Install Docker or Podman. Project tools are never run on the host.'
 fi
 command -v "$engine" >/dev/null 2>&1 || fail "Container engine not found: $engine"
-engine_version=$("$engine" --version)
+engine_version=$("$engine" --version) || {
+    status=$?
+    ui_line "$ui_error" "Cannot run the container engine (exit $status). Check CONTAINER_ENGINE and your installation." >&2
+    exit "$status"
+}
 host_uid=$(id -u)
 host_gid=$(id -g)
 [[ $host_uid != 0 ]] || fail 'Run the container tooling from a non-root account.'
@@ -39,11 +44,15 @@ case "$operation" in
         target=network-tests ;;
     deps-lock) target=lock-tools; network=default ;;
     audit) target=dev; network=default ;;
+    security-reports|security-critical) target=security-tools ;;
+    server-security-scan|server-osv-scan|podman-osv-scan)
+        needs_inventory=true; needs_agent=true; network=default ;;
     osv-scan) target=osv-tools; network=default ;;
     init) ;;
+    menu-servers|server-list|menu-select|renewal-select) needs_inventory=true ;;
     trust-host) needs_inventory=true; write_hosts=true; network=default ;;
     clean_known_hosts) needs_inventory=true; write_hosts=true ;;
-    dnsfilter-update-resolvers|dnsfilter-rollback-resolvers|dnsfilter-renewal-setup|dnsfilter-renew|dnsfilter-renewal-disable|server-backup|server-restore|check-ssh|vpn-server-setup|vpn-firewall-setup|vpn-server-status|vpn-client-add|vpn-client-remove|vpn-client-qrcode|vpn-client-list|vpn-check|vpn-debug|vpn-monitor|check-auto-upgrades|enable-auto-upgrades|disable-auto-upgrades|server-hardening|playbook|dnsfilter-admin-setup|dnsfilter-check-update|dnsfilter-upgrade|dnsfilter-rollback|dnsfilter-status|dnsfilter-logs|dnsfilter-monitor|dnsfilter-enable-ads|dnsfilter-disable-ads|dnsfilter-enable-porn|dnsfilter-disable-porn|dnsfilter-enable-malware|dnsfilter-disable-malware)
+    dnsfilter-update-resolvers|dnsfilter-rollback-resolvers|dnsfilter-renewal-setup|dnsfilter-renew|dnsfilter-renewal-disable|server-backup|server-restore|check-ssh|vpn-server-setup|vpn-firewall-setup|vpn-server-status|vpn-client-add|vpn-client-remove|vpn-client-qrcode|vpn-client-list|vpn-check|vpn-debug|vpn-monitor|check-auto-upgrades|enable-auto-upgrades|disable-auto-upgrades|server-ipv6-disable|server-ipv6-restore|server-ipv6-status|server-hardening|playbook|dnsfilter-admin-setup|dnsfilter-check-update|dnsfilter-upgrade|dnsfilter-rollback|dnsfilter-status|dnsfilter-logs|dnsfilter-monitor|dnsfilter-enable-ads|dnsfilter-disable-ads|dnsfilter-enable-porn|dnsfilter-disable-porn|dnsfilter-enable-malware|dnsfilter-disable-malware)
         needs_inventory=true; needs_agent=true; network=default ;;
     *) fail "Unknown container command: $operation" ;;
 esac
@@ -54,7 +63,29 @@ run_args=(run --rm --interactive --read-only --cap-drop=ALL --security-opt=no-ne
 if [[ $engine_version == *[Pp]odman* ]]; then
     run_args+=(--userns=keep-id)
 fi
-if [[ -t 0 && -t 1 ]]; then run_args+=(--tty); fi
+compact=false
+if [[ -t 0 && -t 1 ]]; then
+    run_args+=(--tty)
+    # Pass a fixed value across the container boundary, never the contents of
+    # a caller's NO_COLOR variable. SSH also passes TERM through to remote PTYs.
+    if [[ -z $ui_reset ]]; then run_args+=(--env NO_COLOR=1 --env TERM=dumb); fi
+    compact=true
+fi
+# The menu captures the picker output even when running in a terminal.
+if [[ ${WG_MENU:-} == 1 ]]; then compact=true; fi
+if [[ $operation == vpn-check && ${WG_VERBOSE:-} != 1 ]]; then
+    # Keep health checks readable in logs as well as on terminals.
+    compact=true
+    run_args+=(--env WG_VPN_SUMMARY=1)
+fi
+if [[ ${WG_VERBOSE:-} == 1 ]]; then compact=false; fi
+quiet_build=$compact
+if [[ ${WG_VERBOSE:-} != 1 && ( $operation == menu-* || $operation == server-list ) ]]; then
+    quiet_build=true
+fi
+if [[ $compact == true && $operation != playbook && ( $needs_inventory == true || $operation == syntax-check ) ]]; then
+    run_args+=(--env WG_COMPACT=1)
+fi
 if [[ $network == none ]]; then run_args+=(--network=none); fi
 
 # Docker --mount treats commas as separators. Reject these paths instead of
@@ -73,13 +104,51 @@ absolute_path() {
 inventory=$(absolute_path "${WG_INVENTORY:-inventory.ini}")
 known_hosts=$(absolute_path "${WG_KNOWN_HOSTS:-.container/known_hosts}")
 if [[ $needs_inventory == true ]]; then
+    if [[ ${WG_SERVER+x} ]]; then run_args+=(--env WG_SERVER); fi
+    if [[ ${WG_MENU:-} == 1 && ${WG_MENU_ENDPOINT+x} ]]; then run_args+=(--env WG_MENU_ENDPOINT); fi
     [[ -f $inventory && -r $inventory ]] || fail "Inventory missing or unreadable: $inventory (run make init)."
     mount_file "$inventory" /run/wireguard/inventory.ini readonly
 fi
+# Resolve a single inventory alias before mounting any ACME account state.
+# The controller checks the alias again against --limit and the saved endpoint.
+case "$operation" in
+    dnsfilter-renewal-setup|dnsfilter-renew|dnsfilter-renewal-disable)
+        if [[ -z ${WG_SERVER:-} ]]; then
+            if [[ -t 0 && $# == 0 ]]; then
+                selection=$(WG_MENU=1 ./scripts/container menu-select)
+                WG_SERVER=${selection%%$'\t'*}
+            else
+                WG_SERVER=$(WG_MENU=1 ./scripts/container renewal-select "$@")
+            fi
+            export WG_SERVER
+            run_args+=(--env WG_SERVER)
+        fi
+        [[ $WG_SERVER =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || fail 'Invalid renewal server alias.'
+        renewal_root="$project_root/.container/renewal"
+        renewal_dir="$renewal_root/$WG_SERVER"
+        for directory in "$project_root/.container" "$renewal_root" "$renewal_dir"; do
+            [[ ! -L $directory ]] || fail 'Refusing a symlink in the controller renewal path.'
+            if [[ ! -d $directory ]]; then mkdir -m 700 -- "$directory"; fi
+            [[ -O $directory ]] || fail 'Controller renewal directories must belong to your account.'
+        done
+        chmod 700 -- "$renewal_root" "$renewal_dir"
+        mount_file "$renewal_dir" /run/wireguard/renewal rw
+        if [[ $operation == dnsfilter-renewal-disable ]]; then
+            if [[ -f $renewal_dir/inwx.json ]]; then
+                needs_agent=false
+                run_args+=(--network=none)
+            fi
+        else
+            target=renewal
+        fi ;;
+esac
 if [[ $needs_agent == true ]]; then
     [[ -s $known_hosts && -r $known_hosts ]] || fail 'Verified SSH host keys are required. Run make trust-host or set WG_KNOWN_HOSTS to a verified known_hosts file.'
     mount_file "$known_hosts" /run/wireguard/known_hosts readonly
     agent_socket=${WG_SSH_AUTH_SOCK:-${SSH_AUTH_SOCK:-}}
+    if [[ $operation == dnsfilter-renew && -z ${WG_SSH_AUTH_SOCK:-} && ! -S $agent_socket ]]; then
+        agent_socket=${WG_RENEWAL_AGENT_FALLBACK:-}
+    fi
     if [[ $(uname -s) == Darwin && $engine_version == *Docker* ]]; then
         agent_socket=${WG_SSH_AUTH_SOCK:-/run/host-services/ssh-auth.sock}
     fi
@@ -107,6 +176,8 @@ if [[ $operation == vpn-client-add || $operation == vpn-client-qrcode || $operat
     mkdir -p -- "$output_dir"
     chmod 700 -- "$output_dir"
     mount_file "$output_dir" /workspace/clients rw
+    export WG_CLIENTS_DIR="$output_dir"
+    run_args+=(--env WG_CLIENTS_DIR)
 fi
 case "$operation" in
     server-backup|server-backup-verify|server-restore)
@@ -129,6 +200,25 @@ case "$operation" in
     vpn-client-add|vpn-client-remove|vpn-client-qrcode|playbook)
         if [[ ${CLIENT_NAME+x} ]]; then run_args+=(--env CLIENT_NAME); fi ;;
 esac
+case "$operation" in
+    clean_known_hosts|server-ipv6-disable|server-ipv6-restore|server-hardening|vpn-firewall-setup|vpn-server-setup|vpn-client-add|dnsfilter-rollback|dnsfilter-rollback-resolvers|playbook)
+        if [[ ${WG_CONFIRM+x} ]]; then run_args+=(--env WG_CONFIRM); fi ;;
+esac
+# Only the removal playbook consumes this approval. It checks the effective
+# client name after Ansible has applied extra variables.
+if [[ ${WG_CONFIRM_REMOVE+x} ]]; then
+    case "$operation" in
+        vpn-client-remove) run_args+=(--env WG_CONFIRM_REMOVE) ;;
+        playbook)
+            for arg in "$@"; do
+                case "$arg" in
+                    wireguard_client_remove.yml|./wireguard_client_remove.yml|/workspace/wireguard_client_remove.yml)
+                        run_args+=(--env WG_CONFIRM_REMOVE)
+                        break ;;
+                esac
+            done ;;
+    esac
+fi
 if [[ $operation == vpn-server-setup ]]; then
     if [[ ${DNS_SERVER+x} ]]; then run_args+=(--env DNS_SERVER); fi
     if [[ ${DNSFILTER+x} ]]; then run_args+=(--env DNSFILTER); fi
@@ -147,14 +237,38 @@ cleanup() {
     rm -rf -- "$build_dir"
 }
 trap cleanup EXIT
+build_image() {
+    local stage=$1 id_file="$build_dir/$1.id" started=$SECONDS status
+    local args=(--target "$stage" --build-arg "WG_UID=$host_uid" --build-arg "WG_GID=$host_gid"
+        --iidfile "$id_file" --file Dockerfile "$project_root")
+    if [[ -t 2 ]]; then ui_line "$ui_info" "  Preparing the local $stage image…" >&2; fi
+    if [[ $quiet_build == true ]]; then
+        # Keep engine warnings live and retain stdout for failed builds.
+        "$engine" build --quiet "${args[@]}" >"$build_dir/build-output"
+    else
+        "$engine" build "${args[@]}" >&2
+    fi || {
+        status=$?
+        if [[ -s $build_dir/build-output ]]; then cat "$build_dir/build-output" >&2; fi
+        ui_line "$ui_error" "Image build failed (exit $status). Use WG_VERBOSE=1 for the full build log." >&2
+        exit "$status"
+    }
+    [[ -s $id_file ]] || fail 'Build returned no image ID. Check that the engine supports --iidfile.'
+    image_id=$(cat "$id_file")
+    [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Container build did not produce an immutable image ID.'
+    if [[ -t 2 ]]; then ui_line "$ui_ok" "  Image ready in $((SECONDS - started))s." >&2; fi
+}
+
+case "$operation" in
+    security-reports|security-critical|server-security-scan|server-osv-scan|podman-osv-scan)
+        source ./scripts/security_scan.sh
+        exit "$scan_status" ;;
+esac
 if [[ $operation == osv-scan ]]; then
     source "$project_root/scripts/osv_scan.sh"
     exit "$osv_exit"
 fi
-"$engine" build --target "$target" --build-arg "WG_UID=$host_uid" --build-arg "WG_GID=$host_gid" \
-    --iidfile "$build_dir/id" --file Dockerfile "$project_root" >&2
-image_id=$(cat "$build_dir/id")
-[[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Container build did not produce an immutable image ID.'
+build_image "$target"
 if [[ $operation == build ]]; then
     printf '%s\n' "$image_id"
     exit 0
@@ -172,3 +286,8 @@ if [[ $operation == integration-test || $operation == firewall-test ]]; then
     exit 0
 fi
 "$engine" "${run_args[@]}" "$image_id" "$operation" "$@"
+
+case "$operation" in
+    dnsfilter-renewal-setup|dnsfilter-renewal-disable)
+        source ./scripts/renewal_timer ;;
+esac

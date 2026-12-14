@@ -118,6 +118,33 @@ AllowedIPs = 10.99.0.2/32
         with self.assertRaisesRegex(ValueError, "empty"):
             state.restore(plain, self.target)
 
+    def test_snapshot_is_private_and_never_replaces_an_existing_file(self):
+        target = self.root / "online.db"
+        source = self.data / "dnsfilter.db"
+        previous = os.umask(0o022)
+        try:
+            state.snapshot(source, target)
+        finally:
+            os.umask(previous)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(target.stat().st_nlink, 1)
+        with closing(sqlite3.connect(target)) as db:
+            self.assertEqual(db.execute("SELECT name FROM blocklists").fetchone(), ("committed",))
+        self.live.execute("DELETE FROM blocklists")
+        self.live.commit()
+        original = target.read_bytes()
+        with self.assertRaises(FileExistsError):
+            state.snapshot(source, target)
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_failed_snapshot_does_not_publish_a_partial_database(self):
+        source, target = self.root / "broken.db", self.root / "snapshot.db"
+        source.write_bytes(b"invalid database")
+        before = set(self.root.iterdir())
+        with self.assertRaises(sqlite3.DatabaseError):
+            state.snapshot(source, target)
+        self.assertEqual(set(self.root.iterdir()), before)
+
     def test_cold_database_snapshot_does_not_create_root_owned_sidecars(self):
         self.live.close()
         state.snapshot(self.data / "dnsfilter.db", self.root / "cold.db")
@@ -146,12 +173,14 @@ sys.exit(int(sys.argv[3]))
                 controller.save(SERVER, None, PASSWORD)
             self.assertEqual(list(destination.iterdir()), [])
             (self.wg / "privatekey").write_text(self.private)
-            controller.save(SERVER, None, PASSWORD)
+            with patch.object(controller, "progress") as progress:
+                controller.save(SERVER, None, PASSWORD)
+                self.assertEqual([call.args[0][:5] for call in progress.call_args_list], ["[1/2]", "[2/2]"])
             saved, = destination.iterdir()
             self.assertEqual(saved.suffix, ".wgbackup")
             self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
             gateway.reset_mock()
-            with patch("builtins.input", return_value="1"), patch("getpass.getpass", return_value=PASSWORD.decode()), \
+            with patch("builtins.input", side_effect=["bad", "0", "1"]), patch("getpass.getpass", return_value=PASSWORD.decode()), \
                     patch("os.umask"):
                 controller.manage("server-backup-verify", None, None, None)
             gateway.assert_not_called()
@@ -229,6 +258,18 @@ sys.exit(int(sys.argv[3]))
                     controller.verify(encrypted, PASSWORD, io.BytesIO())
                 self.assertNotIn(CREDENTIALS["password"], str(failure.exception))
 
+    def test_legacy_revocation_still_allows_backups_without_restoring_admin_access(self):
+        config = self.wg / "wg0.conf"
+        config.write_text(config.read_text().split("# BEGIN ANSIBLE")[0])
+        encrypted, plain = io.BytesIO(), io.BytesIO()
+        controller.encrypt(self.archive(), encrypted, PASSWORD)
+        with patch("builtins.print") as notice:
+            settings, renew = controller.verify(encrypted, PASSWORD, plain)
+        self.assertIn("no longer enrolled", str(notice.call_args))
+        self.assertTrue(settings["dnsfilter_enabled"])
+        self.assertEqual(settings["dnsfilter_admin_peer"], "disabled")
+        self.assertFalse(renew)
+
     def test_expired_certificate_preserves_dns_without_enabling_a_broken_timer(self):
         import backup_validation
         with patch.object(backup_validation, "datetime") as clock:
@@ -280,6 +321,9 @@ except ValueError:
             if command[0] == "ansible-playbook":
                 self.assertEqual(command[command.index("--limit") + 1], SERVER[0])
                 action = command[3]
+                approved = {"server_hardening.yml": "server-hardening", "server_firewall_setup.yml": "vpn-firewall-setup"}
+                expected = f"{approved[action]}/{SERVER[0]}" if action in approved else None
+                self.assertEqual(kwargs.get("env", {}).get("WG_CONFIRM"), expected)
             else:
                 self.assertIn("enable --now wireguard-dnsfilter-renew.timer", command[-1])
                 action = "timer"

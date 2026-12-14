@@ -12,11 +12,8 @@ if [[ $engine_version == *[Pp]odman* ]]; then osv_args+=(--userns=keep-id); fi
 
 osv_build() {
     local stage=$1
-    "$engine" build --target "$stage" --build-arg "WG_UID=$host_uid" --build-arg "WG_GID=$host_gid" \
-        --iidfile "$build_dir/$stage.id" --file Dockerfile "$project_root" >&2
-    built_id=$(cat "$build_dir/$stage.id")
-    [[ $built_id =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'OSV target build did not produce an immutable image ID.'
-    printf '%s\t%s\n' "$stage" "$built_id" >> "$report_dir/images.tsv"
+    build_image "$stage"
+    printf '%s\t%s\n' "$stage" "$image_id" >> "$report_dir/images.tsv"
 }
 
 osv_scan() {
@@ -55,15 +52,15 @@ osv_scan() {
 
 printf 'OSV reports: %s\n' "$report_dir"
 osv_build osv-tools
-scanner_id=$built_id
+scanner_id=$image_id
 osv_scan locks source
 osv_scan requirements recursive
 for scan_target in runtime dev dnsfilter-runtime; do
     osv_build "$scan_target"
     if [[ $engine_version == *[Pp]odman* ]]; then
-        "$engine" save --format=docker-archive --output "$build_dir/image.tar" "$built_id" >&2
+        "$engine" save --format=docker-archive --output "$build_dir/image.tar" "$image_id" >&2
     else
-        "$engine" save --output "$build_dir/image.tar" "$built_id" >&2
+        "$engine" save --output "$build_dir/image.tar" "$image_id" >&2
     fi
     osv_scan "$scan_target" image
     rm -- "$build_dir/image.tar"

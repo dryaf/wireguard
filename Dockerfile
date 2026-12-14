@@ -1,7 +1,7 @@
 # Base images pin multi-platform manifests, not mutable tags.
 FROM ghcr.io/astral-sh/uv:0.13.6@sha256:af22a52f5eafef3d78e551599d405c02df61919d18028f0cea8eda93bc9986d0 AS uv
 
-FROM ghcr.io/google/osv-scanner:v2.7.0@sha256:4f3b7e2c64b9d38a5febc5a7e4a3dfef1d1362f726dea7a2ef4762b46469fcd0 AS osv
+FROM ghcr.io/google/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde AS osv
 
 # Optional dnsfilter: fixed upstream source, toolchain, module sums and runtime.
 # This target also builds remotely using only this Dockerfile as its context.
@@ -121,6 +121,12 @@ COPY scripts/osv_report.py scripts/osv_report.py
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 XDG_CACHE_HOME=/tmp/osv-cache GOMAXPROCS=2
 ENTRYPOINT ["osv-scanner"]
 
+FROM osv-tools AS security-tools
+COPY scripts/security_scan.py scripts/security_advice.py scripts/security_changes.py \
+    scripts/security_overview.py scripts/ubuntu_vex.py scripts/ubuntu_osv.py scripts/cli_output.py scripts/
+ENV OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=/databases
+ENTRYPOINT ["python", "scripts/security_scan.py"]
+
 FROM base AS python-deps
 COPY requirements.in requirements-dev.in requirements.txt requirements-dev.txt requirements.yml ./
 COPY locks/ ./locks/
@@ -143,7 +149,7 @@ ENTRYPOINT ["python", "scripts/container_cli.py"]
 
 # The audit image does not contain project playbooks, tests or application sources.
 FROM python-deps AS dev
-COPY scripts/container_cli.py scripts/gateway.py scripts/
+COPY scripts/container_cli.py scripts/gateway.py scripts/cli_output.py scripts/
 RUN python -m pip install --force-reinstall --require-hashes --only-binary=:all: -r locks/requirements-dev.lock \
     && python -m pip check
 USER ${WG_UID}:${WG_GID}
@@ -164,5 +170,21 @@ RUN mkdir -p /usr/local/lib/wireguard-manager \
 
 FROM controller AS dnsfilter-tests
 COPY --from=dnsfilter-build --chmod=0555 /out/dns-filter /opt/dnsfilter/dns-filter
+
+# Only the controller renewal commands need an ACME client.
+FROM openssh-build AS lego-build
+RUN case "$(dpkg --print-architecture)" in \
+        amd64) arch=amd64; checksum=bab5a59a03228831202508fb714d528d2a5fd354ffc604e6f95bb70df88942ed ;; \
+        arm64) arch=arm64; checksum=6c55e6371a2fde96162029a54a066c9ec4b40bdee6797e529e9a6d553e5e911d ;; \
+        *) exit 1 ;; \
+    esac \
+    && curl --fail --show-error --location --proto '=https' --proto-redir '=https' --max-time 180 \
+        "https://github.com/go-acme/lego/releases/download/v5.10.2/lego_v5.10.2_linux_${arch}.tar.gz" -o lego.tar.gz \
+    && printf '%s  lego.tar.gz\n' "$checksum" | sha256sum --check \
+    && tar -xzf lego.tar.gz lego LICENSE
+
+FROM controller AS renewal
+COPY --from=lego-build --chmod=0555 /src/lego /usr/local/bin/lego
+COPY --from=lego-build /src/LICENSE /usr/local/share/licenses/lego/LICENSE
 
 FROM controller AS runtime

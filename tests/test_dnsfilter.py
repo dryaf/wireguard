@@ -27,11 +27,14 @@ def templates():
 
 
 class DNSFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(container_cli, "servers", return_value=[("vpn", "192.0.2.1", 22, {"ansible_user": "root"})]))
+
     def test_prompt_accepts_yes_and_no_and_retries_typographical_errors(self):
         environment = dict(os.environ)
         environment.pop("DNSFILTER", None)
         with patch.dict(os.environ, environment, clear=True):
-            for reply, expected in (("YES", True), ("n", False), ("", False)):
+            for reply, expected in (("YES", True), ("n", False), ("", None)):
                 with self.subTest(reply=reply), patch("builtins.input", return_value=reply):
                     self.assertEqual(container_cli.ask_dnsfilter(), expected)
             with patch("builtins.input", side_effect=["perhaps", "yes"]), patch("builtins.print"):

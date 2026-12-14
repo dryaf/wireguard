@@ -76,18 +76,43 @@ if managed and failure in sys.argv:
         probe.chmod(0o700)
         return local
 
-    def run_play(self, root, failure="", enabled=True):
+    def run_play(self, root, failure="", enabled=True, tasks=None):
         playbook = root / "test.yml"
         playbook.write_text(yaml.safe_dump([{
             "hosts": "localhost", "gather_facts": False,
             "vars": {"ansible_connection": "local", "ansible_python_interpreter": sys.executable,
                      "ansible_facts": {"apparmor": {"status": "enabled" if enabled else "disabled"}}},
-            "tasks": [{"ansible.builtin.import_tasks": str(root / "configure_wireguard_apparmor.yml")}],
+            "tasks": tasks or [{"ansible.builtin.import_tasks": str(root / "configure_wireguard_apparmor.yml")}],
         }]))
         return subprocess.run(["ansible-playbook", "-i", "localhost,", str(playbook)], cwd=ROOT,
                               env=dict(os.environ, PATH=str(root) + ":" + os.environ["PATH"],
                                        APPARMOR_TEST_FAILURE=failure, ANSIBLE_STDOUT_CALLBACK="ansible.posix.json"),
                               text=True, capture_output=True, timeout=90)
+
+    def test_ipv6_disable_checks_confinement_before_grub(self):
+        tasks = yaml.safe_load((ROOT / "server_ipv6.yml").read_text())[0]["tasks"]
+        copy_index = next(i for i, t in enumerate(tasks) if "ansible.builtin.copy" in t)
+        stage_index = next(i for i, t in enumerate(tasks) if t.get("register") == "ipv6_result")
+        guards = tasks[copy_index + 1:stage_index]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            local = self.fixture(root)
+            before = local.read_bytes()
+            # Supply simulated AppArmor facts even on hosts without AppArmor.
+            (root / "tasks").symlink_to(root, target_is_directory=True)
+            setup = guards[0]["block"][0]
+            self.assertIn("apparmor", setup["ansible.builtin.setup"]["gather_subset"])
+            setup["when"] = False
+            preview = [{"ansible.builtin.set_fact": {
+                "server_ipv6_action": "disable", "ipv6_hook": {"stat": {"isreg": True}}}}]
+            marker = root / "grub"
+            preview.extend(guards)
+            preview.append({"ansible.builtin.file": {"path": str(marker), "state": "touch"}})
+            result = self.run_play(root, failure="probe", tasks=preview)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("previous local policy was restored", result.stdout)
+            self.assertFalse(marker.exists())
+            self.assertEqual(local.read_bytes(), before)
 
     def test_install_is_idempotent_and_preserves_administrator_rules(self):
         for name in ("wg-quick", "usr.bin.wg-quick"):
@@ -101,6 +126,8 @@ if managed and failure in sys.argv:
                         self.assertEqual(json.loads(result.stdout)["stats"]["localhost"]["changed"], 0)
                 self.assertTrue(local.read_text().startswith("# Administrator customization\n/etc/hosts r,\n"))
                 self.assertEqual(local.read_text().count("profile wireguard-firewall {"), 1)
+                self.assertIn("/sys/module/ipv6/parameters/disable r,", local.read_text())
+                self.assertIn("@{PROC}/@{pid}/net/if_inet6 r,", local.read_text())
                 self.assertEqual(list(local.parent.iterdir()), [local])
                 calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
                 self.assertEqual([call[0] for call in calls], ["--names", "--skip-kernel-load", "--replace"] * 2)

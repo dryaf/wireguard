@@ -3,6 +3,7 @@
 import getpass
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -10,7 +11,8 @@ import subprocess
 import sys
 import tempfile
 
-from gateway import gateway_command, select_server
+from cli_output import notice, progress
+from gateway import confirm, confirm_operation
 
 ADMIN = "/etc/wireguard-dnsfilter/admin"
 ADMIN_HASH = re.compile(r"\$argon2id\$v=19\$m=65536,t=3,p=1\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}")
@@ -51,7 +53,7 @@ def choose_peer(output, default):
     return peer
 
 
-def certificate(remote, domain):
+def certificate(remote, domain, *, keep_installed=False):
     live = f"/etc/letsencrypt/live/{domain}"
     options = {}
     for kind, cert, key in (("certbot", live + "/fullchain.pem", live + "/privkey.pem"),
@@ -60,7 +62,8 @@ def certificate(remote, domain):
             options[kind] = cert
     if options:
         default = next(iter(options))
-        if "installed" in options and remote("test", "-s", "/etc/wireguard-dnsfilter/renewal/inwx.json", check=False).returncode == 0:
+        if "installed" in options and (keep_installed or remote(
+                "test", "-s", "/etc/wireguard-dnsfilter/renewal/inwx.json", check=False).returncode == 0):
             default = "installed"
         print("Existing certificate sources — " + ", ".join(options))
         choice = input(f"Certificate source or 'issue' for a manual DNS challenge [{default}]: ").strip() or default
@@ -71,7 +74,7 @@ def certificate(remote, domain):
             raise ValueError("Unknown certificate source")
     print(f"Certbot will request a public certificate for {domain}. Add its TXT value at "
           f"_acme-challenge.{domain} when prompted. Manual DNS certificates require manual renewal.")
-    if input("Install Certbot if needed and run the DNS challenge? [y/N]: ").strip().lower() not in ("yes", "y"):
+    if not confirm("Install Certbot if needed and run the DNS challenge?"):
         raise ValueError("TLS setup cancelled. See docs/OPERATIONS.md for existing certificate paths.")
     if remote("test", "-x", "/usr/bin/certbot", check=False).returncode:
         remote("apt-get", "update", tty=True)
@@ -102,13 +105,13 @@ def password_hash(remote, can_keep):
             return ""
         length = len(password.encode())
         if length < 12:
-            print("Password too short. Use at least 12 bytes and try again.", flush=True)
+            notice("Password too short. Use at least 12 bytes and try again.", "warning")
         elif length > 1024:
-            print("Password too long. Use at most 1024 bytes and try again.", flush=True)
+            notice("Password too long. Use at most 1024 bytes and try again.", "warning")
         elif "\r" in password or "\n" in password:
-            print("Use a single line and try again.", flush=True)
+            notice("Use a single line and try again.", "warning")
         elif password != getpass.getpass("Confirm administrator password: "):
-            print("Passwords do not match. Enter the password again.", flush=True)
+            notice("Passwords do not match. Enter the password again.", "warning")
         else:
             break
     # No PTY, environment variables, command line arguments or Ansible password facts.
@@ -119,10 +122,27 @@ def password_hash(remote, can_keep):
     return hashed
 
 
-def configure(servers, ssh_command, inventory):
+def installed_admin(remote):
+    import yaml
+    result = remote("cat", "/etc/wireguard-dnsfilter/config.yml")
+    try:
+        config = yaml.safe_load(result.stdout) or {}
+        admin = config.get("dashboard", {}).get("admin", {})
+        if not admin.get("enabled"):
+            return "", ""
+        domain = admin_hostname(admin)
+        [network] = admin["allowed_clients"]
+        client = ipaddress.IPv4Network(network)
+        if client.prefixlen != 32:
+            raise ValueError
+        return domain, str(client.network_address)
+    except (yaml.YAMLError, KeyError, TypeError, ValueError, AttributeError):
+        raise ValueError("Check the installed DNS administrator hostname and client grant before continuing.") from None
+
+
+def configure(server, ssh_command, inventory):
     if not sys.stdin.isatty():
         raise ValueError("Run make dnsfilter-admin-setup from an interactive terminal")
-    server = select_server(servers)
     name = server[0]
     _, host, _, variables = server
     ssh = ssh_command(server)
@@ -133,17 +153,24 @@ def configure(servers, ssh_command, inventory):
                               check=check, text=True, input=data, stdin=None if tty or data is not None else subprocess.DEVNULL,
                               stdout=None if tty else subprocess.PIPE)
 
-    print(f"Checking DNS filter on {name}…", flush=True)
+    notice(f"Checking DNS filter on {name}…")
     report = json.loads(remote("podman", "exec", "wireguard-dnsfilter", "/dns-filter",
                                "-configFile", "/etc/dnsfilter.yml", "-checkConfig").stdout)
     if not report.get("dashboard_addr") or not report.get("database_path"):
         raise ValueError("Enable full mode first with DNSFILTER=yes DNSFILTER_MODE=full make vpn-server-setup")
-    default = variables.get("dnsfilter_admin_hostname", "")
+    saved_domain, saved_peer = installed_admin(remote)
+    default = saved_domain or variables.get("dnsfilter_admin_hostname", "")
     gateway = report["dashboard_addr"].split(":")[0]
     hint = f" [{default}]" if default else ""
     domain = hostname(input(f"Admin DNS hostname pointing to {gateway}{hint}: ") or default)
-    peer = choose_peer(remote("wg", "show", "wg0", "allowed-ips").stdout, variables.get("dnsfilter_admin_peer"))
-    source = certificate(remote, domain)
+    peer = choose_peer(remote("wg", "show", "wg0", "allowed-ips").stdout, saved_peer or variables.get("dnsfilter_admin_peer"))
+    approval = os.environ.copy()
+    approval.pop("WG_CONFIRM", None)
+    if saved_domain and (domain, peer) != (saved_domain, saved_peer):
+        confirm_operation(server, "dnsfilter-admin-setup",
+                          f"Replace the administrator grant for {saved_peer} at {saved_domain} with {peer} at {domain}.")
+        approval["WG_CONFIRM"] = f"dnsfilter-admin-setup/{name}"
+    source = certificate(remote, domain, keep_installed=domain == saved_domain)
     can_keep = remote("test", "-s", ADMIN + "/admin.hash", check=False).returncode == 0
     hashed = password_hash(remote, can_keep)
     # Pass only the hash via a mode-0600 file on the controller's temporary filesystem.
@@ -153,43 +180,13 @@ def configure(servers, ssh_command, inventory):
         path.write_text(json.dumps(dict(dnsfilter_action="admin-setup", dnsfilter_admin_peer=peer,
                                         dnsfilter_admin_hostname=domain, dnsfilter_admin_source=source,
                                         dnsfilter_new_hash=hashed, dnsfilter_admin_target=name)))
+        progress(f"Applying dashboard access and TLS settings on {name}…")
         subprocess.run(["ansible-playbook", "-i", inventory, "wireguard_dnsfilter.yml",
-                        "--limit", name, "--extra-vars", f"@{path}"], check=True)
-    print(f"Connect from {peer} through WireGuard and open https://{domain}:18443/admin")
+                        "--limit", name, "--extra-vars", f"@{path}"], check=True, env=approval)
+    notice(f"Connect from {peer} through WireGuard and open https://{domain}:18443/admin", "success")
 
 
 def install_renewal(name, inventory):
+    progress(f"Installing certificate renewal tools on {name}…")
     subprocess.run(["ansible-playbook", "-i", inventory, "wireguard_renewal.yml",
                     "--limit", name, "--extra-vars", json.dumps({"renewal_target": name})], check=True)
-
-
-def renewal(command, server, ssh_command, inventory):
-    import yaml
-    helper = "/usr/local/lib/wireguard-manager/dnsfilter_renew.py"
-    if command == "dnsfilter-renewal-disable":
-        if input("Stop the timer and delete stored INWX credentials? [y/N]: ").lower() != "y":
-            raise ValueError("Cancelled")
-        subprocess.run(gateway_command(server, ssh_command, helper, "disable"), check=True)
-        return
-    if command == "dnsfilter-renew":
-        subprocess.run(gateway_command(server, ssh_command, helper, "renew"), check=True)
-        return
-    result = subprocess.run(gateway_command(server, ssh_command, "cat", "/etc/wireguard-dnsfilter/config.yml"),
-                            stdout=subprocess.PIPE, check=True)
-    admin = yaml.safe_load(result.stdout).get("dashboard", {}).get("admin", {})
-    domain = admin_hostname(admin)
-    print(f"Request a new Let's Encrypt certificate for {domain} via INWX and enable automatic renewal.\n"
-          "Use a restricted INWX account. The server stores its credentials in root-only files.\n"
-          "Review https://letsencrypt.org/repository/ before accepting the terms.")
-    if input("Accept the subscriber agreement and proceed? [y/N]: ").lower() != "y":
-        raise ValueError("Cancelled")
-    email = input("ACME contact email: ").strip()
-    user = input("INWX username: ").strip()
-    password = getpass.getpass("INWX password: ")
-    secret = getpass.getpass("INWX TOTP seed if required (Enter skips): ").strip()
-    if not re.fullmatch(r"[^\s@]+@[^\s@]+", email) or not user or not password:
-        raise ValueError("Email, INWX username and password are required")
-    install_renewal(server[0], inventory)
-    settings = dict(hostname=domain, username=user, email=email, password=password, shared_secret=secret)
-    subprocess.run(gateway_command(server, ssh_command, helper, "setup"),
-                   input=json.dumps(settings).encode(), check=True)

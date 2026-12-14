@@ -56,14 +56,57 @@ def managed_hook(settings):
     return None
 
 
+class HealthSummary:
+    """Summarize probe results before transport, without parsing command output."""
+
+    def __init__(self):
+        self.passed = 0
+        self.highlights = []
+        self.findings = {"FAIL": [], "WARN": []}
+
+    def add(self, status, name, detail, hint):
+        if status == "PASS":
+            self.passed += 1
+            if name in {"WireGuard service", "Configured VPN address", "Internet masquerade rule",
+                        "DNS filter local health", "Client handshakes"}:
+                self.highlights.append(f"[PASS] {name} · {detail}")
+            elif name in {"IPv4 forwarding", "VPN encrypted DNS restrictions", "DNS redirect (udp)", "DNS redirect (tcp)"}:
+                self.highlights.append(f"[PASS] {name}")
+        elif status in self.findings:
+            # Even a failed command can return a whole table. Keep its first
+            # useful line here and leave the full output available in vpn-debug.
+            first = next((line.strip() for line in detail.splitlines() if line.strip()), "")
+            if len(first) > 160:
+                first = first[:157] + "..."
+            self.findings[status].append((name, first, hint))
+
+    def show(self):
+        warnings = len(self.findings["WARN"])
+        failures = len(self.findings["FAIL"])
+        print(f"{self.passed} passed · {warnings} warning{'' if warnings == 1 else 's'} · {failures} failed")
+        for line in self.highlights:
+            print(line)
+        for status, findings in self.findings.items():
+            for name, detail, hint in findings:
+                print(f"[{status}] {name}: {detail}")
+                if hint:
+                    print(f"  Next: {hint}")
+        if not failures:
+            print("Full diagnostics available with make vpn-debug.")
+
+
 class Diagnostics:
-    def __init__(self, root=Path("/"), runner=run):
+    def __init__(self, root=Path("/"), runner=run, summary=False):
         self.root = root
         self.run = runner
         self.failures = 0
+        self.summary = HealthSummary() if summary else None
 
     def report(self, status, name, detail, hint=""):
         self.failures += status == "FAIL"
+        if self.summary:
+            self.summary.add(status, name, detail, hint)
+            return
         print(f"[{status}] {name}: {detail}")
         if hint:
             print(f"  Next: {hint}")
@@ -145,14 +188,15 @@ class Diagnostics:
                 rc, _, err = self.run(["iptables", "-w", "5", "-t", table, "-C", chain, *rule])
                 detail = "Managed rule present" if rc == 0 else (err or "Managed rule missing")
                 if chain == "POSTROUTING":
-                    detail = f"WAN {egress}: {detail}"
+                    detail = f"WAN {egress}" if self.summary and rc == 0 else f"WAN {egress}: {detail}"
                 self.report("PASS" if rc == 0 else "FAIL", name,
                             detail,
                             "" if rc == 0 else "Review the wg-quick startup failure and restore the managed firewall hooks.")
         else:
             self.report("WARN", "Firewall rule validation", "No recognized managed PostUp hook",
-                        "Review the rules above for wg0 forwarding, established return traffic, WAN masquerading and DNS DNAT.")
-        self.report("WARN", "Firewall reachability", "Rule presence alone does not verify packet traversal",
+                        "Check forwarding, return traffic, masquerading and DNS rules with make vpn-debug.")
+        self.report("WARN", "Firewall reachability", "Client traffic still needs verification",
+                    "From a VPN client, test a public IPv4 address, a DNS lookup and a website." if self.summary else
                     "Review rule order, return traffic, native nftables chains and the VPS provider firewall; test from a VPN client.")
 
     def check(self):
@@ -187,13 +231,14 @@ class Diagnostics:
                             subnet = str(configured.network)
                             present = str(configured) in link.split()
                             self.report("PASS" if present else "FAIL", "Configured VPN address",
-                                        f"{configured}: {'present' if present else 'missing from wg0'}")
+                                        str(configured) if present else f"{configured} missing from wg0")
                     except ValueError:
                         self.report("FAIL", "VPN address", "Invalid address in wg0.conf")
         if settings.get("mtu") and rc == 0:
             mtu = settings["mtu"][-1]
             live_mtu = re.search(r"\bmtu (\d+)\b", link)
-            self.report("PASS" if live_mtu and live_mtu[1] == mtu else "FAIL", "Configured MTU", f"Expected {mtu}; see wg0 above")
+            self.report("PASS" if live_mtu and live_mtu[1] == mtu else "FAIL", "Configured MTU",
+                        f"expected={mtu}, live={live_mtu[1] if live_mtu else 'unknown'}")
         port_rc, port = self.probe("WireGuard UDP listen port", ["wg", "show", "wg0", "listen-port"])
         if port_rc == 0:
             expected = settings.get("listenport", [port])[-1]
@@ -205,7 +250,11 @@ class Diagnostics:
         if rc == 0:
             self.expect("wg0 IPv4 forwarding", ["sysctl", "-n", "net.ipv4.conf.wg0.forwarding"], "1",
                         "Review per-interface sysctl/UFW forwarding overrides for wg0.")
-        self.probe("IPv6 forwarding (this VPN provides IPv4 Internet)", ["sysctl", "net.ipv6.conf.all.forwarding"], required=False)
+        flag = self.root / "sys/module/ipv6/parameters/disable"
+        if flag.is_file() and flag.read_text().strip() == "1":
+            self.report("INFO", "IPv6", "Disabled by the kernel boot option")
+        else:
+            self.probe("IPv6 forwarding (this VPN provides IPv4 Internet)", ["sysctl", "net.ipv6.conf.all.forwarding"], required=False)
         self.probe("Reverse path filtering", ["sysctl", "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.default.rp_filter",
                                                "net.ipv4.conf.wg0.rp_filter"], required=False)
         self.persistent_forwarding()
@@ -238,19 +287,29 @@ class Diagnostics:
         self.probe("Server DNS lookup", ["getent", "ahostsv4", "example.com"], required=False)
         rc, handshakes, _ = self.run(["wg", "show", "wg0", "latest-handshakes"])
         try:
-            stamps = [int(line.split()[1]) for line in handshakes.splitlines()] if rc == 0 else []
+            if rc:
+                raise ValueError
+            stamps = [int(line.split()[1]) for line in handshakes.splitlines()]
             recent = sum(0 < stamp and 0 <= time.time() - stamp <= 180 for stamp in stamps)
-            self.report("PASS" if recent else "WARN", "Client handshakes",
-                        f"{recent}/{len(stamps)} peers have a handshake within 180 seconds (peer keys omitted)",
-                        "" if recent else "Connect a client and generate traffic; idle peers are not proof of failure. Check UDP/provider firewall if none connect.")
+            if stamps:
+                self.report("PASS" if recent else "WARN", "Client handshakes",
+                            f"{recent}/{len(stamps)} peers with a handshake in the last 180 seconds",
+                            "" if recent else "Send traffic through the VPN and check again. Idle peers can be normal.")
+            else:
+                self.report("WARN", "Client handshakes", "No peers on wg0",
+                            "Check make vpn-client-list or use make vpn-client-add to enroll a device.")
         except (ValueError, IndexError):
-            self.report("WARN", "Client handshakes", "Unable to parse WireGuard handshake status")
+            self.report("WARN", "Client handshakes", "Unable to read WireGuard handshake status",
+                        "Check the interface with make vpn-server-status.")
         self.report("INFO", "Client Internet test",
                     "From a connected client, test a public IPv4 address, then a DNS lookup and a website. "
                     "Server DNS/health checks do not exercise client DNS redirection or forwarding.")
-        print(f"\nResult: {self.failures} failed check(s). No configuration or services changed.")
+        if self.summary:
+            self.summary.show()
+        else:
+            print(f"\nResult: {self.failures} failed check(s). No configuration or services changed.")
         return 1 if self.failures else 0
 
 
 if __name__ == "__main__":
-    sys.exit(Diagnostics().check())
+    sys.exit(Diagnostics(summary="--summary" in sys.argv[1:]).check())

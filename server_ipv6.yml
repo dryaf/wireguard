@@ -1,0 +1,87 @@
+---
+- name: Manage kernel IPv6 support at boot
+  hosts: servers
+  become: true
+  gather_facts: false
+  vars:
+    server_ipv6_action: status
+  tasks:
+    - name: Require one target and a supported operation
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | length == 1
+          - server_ipv6_action in ['disable', 'restore', 'status']
+        quiet: true
+
+    - name: Confirm the kernel IPv6 change
+      ansible.builtin.include_tasks: tasks/confirm_operation.yml
+      vars:
+        confirmation_action: "server-ipv6-{{ server_ipv6_action }}"
+        confirmation_effect: >-
+          {{ 'Disable all IPv6 including ::1 on the next boot. Verify IPv4 SSH, DNS and VPN endpoints and keep the provider console open.'
+             if server_ipv6_action == 'disable' else
+             'Remove the managed IPv6 boot restriction. Check IPv6 firewall rules before rebooting.' }}
+          This command does not reboot the server.
+      when: server_ipv6_action != 'status'
+
+    - name: Read the actual SSH transport before disabling IPv6
+      ansible.builtin.command: /usr/bin/printenv SSH_CONNECTION
+      become: false
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      register: ipv6_ssh
+      no_log: true
+      when: server_ipv6_action == 'disable'
+
+    - name: Verify IPv4 SSH and GRUB before preparing existing VPN hooks
+      server_ipv6:
+        action: disable
+        connection: "{{ ipv6_ssh.stdout | default('') }}"
+      check_mode: true
+      changed_when: false
+      when: server_ipv6_action == 'disable'
+
+    - name: Check for a managed VPN firewall helper
+      ansible.builtin.stat:
+        path: /usr/local/lib/wireguard-manager/wireguard_firewall.py
+      register: ipv6_hook
+      when: server_ipv6_action == 'disable'
+
+    - name: Prepare existing VPN and DNS guards for a kernel without IPv6
+      ansible.builtin.copy:
+        src: files/wireguard_firewall.py
+        dest: /usr/local/lib/wireguard-manager/wireguard_firewall.py
+        owner: root
+        group: root
+        mode: '0700'
+      when: server_ipv6_action == 'disable' and ipv6_hook.stat.isreg | default(false)
+
+    - name: Validate the updated firewall hook under the installed WireGuard confinement
+      when:
+        - server_ipv6_action == 'disable'
+        - ipv6_hook.stat.isreg | default(false)
+        - not ansible_check_mode
+      block:
+        - name: Detect AppArmor without gathering unrelated server facts
+          ansible.builtin.setup:
+            gather_subset: ['!all', '!min', apparmor]
+            filter: ansible_apparmor
+
+        - name: Update the local policy and test the confined hook before touching GRUB
+          ansible.builtin.include_tasks: tasks/configure_wireguard_apparmor.yml
+
+    - name: Inspect or stage the kernel IPv6 policy
+      server_ipv6:
+        action: "{{ server_ipv6_action }}"
+        connection: "{{ ipv6_ssh.stdout | default('') }}"
+      register: ipv6_result
+
+    - name: Report the running kernel and next boot separately
+      ansible.builtin.debug:
+        msg:
+          ipv6_sockets: "{{ ipv6_result.ipv6_sockets }}"
+          booted_with_ipv6_disable: "{{ ipv6_result.booted_with_disable }}"
+          grub_policy: "{{ ipv6_result.grub }}"
+          managed_drop_in: "{{ ipv6_result.managed }}"
+          next_step: "{{ ipv6_result.next_step }}"

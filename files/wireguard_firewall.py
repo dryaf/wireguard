@@ -33,6 +33,22 @@ DOH_ADDRESSES = (
 )
 
 
+def firewall_families(*, probe=False):
+    # Older profiles on dual-stack hosts may not yet allow the sysfs read.
+    # Always exercise it during the confined preflight, before the next boot.
+    table = Path("/proc/net/if_inet6").exists()
+    if table and not probe:
+        return (False, True)
+    flag = Path("/sys/module/ipv6/parameters/disable")
+    try:
+        disabled = flag.read_text().strip() == "1"
+    except FileNotFoundError:
+        disabled = False
+    if disabled and not table:
+        return (False,)
+    return (False, True)
+
+
 def dns_egress_rules():
     # Only packets forwarded from peers traverse these rules. The host-network
     # DNS service and list updater originate their own requests on OUTPUT.
@@ -195,7 +211,7 @@ class WireGuardFirewall:
         """Exercise hook permissions without adding or deleting firewall rules."""
         self.wan_interface("auto")
         with self.locked():
-            for ipv6 in (False, True):
+            for ipv6 in firewall_families(probe=True):
                 self.owned_rules(ipv6=ipv6)
                 tables = ("filter",) if ipv6 else ("filter", "nat")
                 self.run(["ip6tables-restore" if ipv6 else "iptables-restore", "--test", "--wait", "10", "--noflush"],
@@ -216,7 +232,7 @@ class WireGuardFirewall:
             changed = False
             # Go can use a dual-stack listener for a wildcard IPv4 address.
             # Protect both families before allowing the service to start.
-            for ipv6 in (False, True):
+            for ipv6 in firewall_families():
                 current = self.owned_rules(DNS_TAG, ipv6)
                 inputs = [line for line in self.run(["ip6tables-save" if ipv6 else "iptables-save", "-t", "filter"]).splitlines() if line.startswith("-A INPUT ")]
                 normalized = lambda lines: [shlex.split(line) for line in lines]
@@ -257,7 +273,7 @@ class WireGuardFirewall:
     def unprotect_dns(self):
         with self.locked():
             ipv4 = self.clear(DNS_TAG)
-            ipv6 = self.clear(DNS_TAG, ipv6=True)
+            ipv6 = True in firewall_families() and self.clear(DNS_TAG, ipv6=True)
             return ipv4 or ipv6
 
     def dns_egress_active(self):

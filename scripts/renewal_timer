@@ -1,0 +1,69 @@
+# Sourced on the controller after successful setup or confirmed removal.
+# Never put INWX values or SSH private keys in the host user service.
+unit="dnsfilter-renew-$WG_SERVER"
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+marker="# Managed by $project_root/scripts/renewal_timer"
+for suffix in service timer; do
+    file="$unit_dir/$unit.$suffix"
+    if [[ -L $file ]] || { [[ -e $file ]] && [[ $(head -n 1 -- "$file") != "$marker" ]]; }; then
+        fail "Refusing to replace another controller's unit at $file."
+    fi
+done
+if [[ $operation == dnsfilter-renewal-disable ]]; then
+    if [[ -f $unit_dir/$unit.timer ]]; then
+        systemctl --user disable --now "$unit.timer"
+        ui_line "$ui_ok" "Stopped the local $unit.timer."
+    fi
+    return 0
+fi
+if [[ $(uname -s) != Linux ]] || ! systemctl --user show --property=Version >/dev/null 2>&1; then
+    ui_line "$ui_warn" "No local systemd user session. Schedule WG_SERVER=$WG_SERVER make dnsfilter-renew daily with your SSH agent."
+    return 0
+fi
+if systemctl --user is-enabled --quiet "$unit.timer" && systemctl --user is-active --quiet "$unit.timer"; then
+    ui_line "$ui_ok" "Local $unit.timer is already active."
+    return 0
+fi
+read -r -p "Enable twice-daily renewal checks on this computer for $WG_SERVER? [Y/n] " answer || exit 1
+case $answer in
+    y|Y|yes|Yes|YES|'') ;;
+    *) ui_line "$ui_warn" "Local timer left unchanged. Run WG_SERVER=$WG_SERVER make dnsfilter-renew regularly."
+       return 0 ;;
+esac
+for value in "$project_root" "$inventory" "$known_hosts" "$agent_socket" "$engine"; do
+    [[ $value != *['%"\\']* && $value != *[[:cntrl:]]* ]] || fail 'Unsupported character in a local timer path.'
+done
+mkdir -p -- "$unit_dir"
+cat > "$unit_dir/$unit.service" <<EOF
+$marker
+[Unit]
+Description=Renew the DNS dashboard certificate for $WG_SERVER from this controller
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30min
+UMask=0077
+WorkingDirectory=$project_root
+Environment="WG_SERVER=$WG_SERVER"
+Environment="WG_INVENTORY=$inventory"
+Environment="WG_KNOWN_HOSTS=$known_hosts"
+Environment="CONTAINER_ENGINE=$engine"
+Environment="WG_RENEWAL_AGENT_FALLBACK=$agent_socket"
+ExecStart=/usr/bin/make --no-print-directory dnsfilter-renew
+EOF
+cat > "$unit_dir/$unit.timer" <<EOF
+$marker
+[Unit]
+Description=Check the $WG_SERVER dashboard certificate twice a day
+
+[Timer]
+OnCalendar=*-*-* 00,12:00:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now "$unit.timer"
+ui_line "$ui_ok" "Enabled $unit.timer on this computer. Keep your SSH agent available to the user session."

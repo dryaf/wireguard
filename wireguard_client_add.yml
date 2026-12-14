@@ -3,7 +3,6 @@
   become: yes
   gather_facts: yes
   vars:
-    wireguard_mtu: 1280
     client_name: "{{ lookup('env', 'CLIENT_NAME') }}"
     wireguard_allow_legacy_names: true
   vars_prompt:
@@ -12,14 +11,15 @@
         Choose protection for this client
           1) rosenpass (dynamic post-quantum PSK for Linux, desktop or router)
           2) psk (unique static 256-bit PSK for iOS or Android)
-        Enter rosenpass or psk
+        Enter keeps the enrolled mode. New clients require a choice
       private: false
+      default: keep
 
   tasks:
-    - name: Require an explicit protection mode
+    - name: Require an explicit protection mode for new clients
       ansible.builtin.assert:
         that:
-          - pqc_mode | default('') in ['rosenpass', 'psk', '1', '2']
+          - pqc_mode | default('') in ['rosenpass', 'psk', '1', '2', 'keep']
           - not (rotate_psk | default(false) | bool) or pqc_mode in ['psk', '2']
         fail_msg: Choose rosenpass or psk. Only static PSKs can be rotated with rotate_psk.
 
@@ -30,6 +30,17 @@
 
     - name: Validate client name
       import_tasks: tasks/validate_client_name.yml
+
+    - name: Confirm rotate-psk before applying changes
+      ansible.builtin.include_tasks: tasks/confirm_operation.yml
+      vars:
+        confirmation_action: rotate-psk
+        confirmation_effect: "Replace the static PSK for {{ client_name }}. The old profile will stop working."
+        confirmation_suffix: "/{{ client_name }}"
+      when: rotate_psk | default(false) | bool
+
+    - name: Reuse the server MTU and Rosenpass port
+      ansible.builtin.import_tasks: tasks/load_wireguard_settings.yml
 
     - name: Install transaction helper
       import_tasks: tasks/install_wireguard_manager.yml
@@ -66,7 +77,7 @@
             client_private_key: {stdout: '$WG_CLIENT_PRIVATE_KEY'}
             server_public_key: {stdout: '$WG_SERVER_PUBLIC_KEY'}
             wireguard_gateway_ip: '$WG_GATEWAY_IP'
-            wireguard_port: '$WG_SERVER_PORT'
+            client_endpoint_port: '$WG_SERVER_PORT'
           diff: false
 
         - name: Create or resume the client and reconcile the running configuration
@@ -109,4 +120,4 @@
       ansible.builtin.include_tasks: tasks/export_client.yml
       vars:
         export_extension: png
-      when: pqc_mode in ['psk', '2']
+      when: (client_creation.stdout | from_json).mode == 'psk'

@@ -23,6 +23,8 @@ profile wireguard-firewall {
   /etc/wireguard/.firewall.lock rwk,
   /run/xtables.lock rwk,
   @{PROC}/@{pid}/net/ip{,6}_tables_{names,matches,targets} r,
+  @{PROC}/@{pid}/net/if_inet6 r,
+  /sys/module/ipv6/parameters/disable r,
 
   signal (send) set=(chld) peer={wg-quick,/usr/bin/wg-quick},
   signal (receive) peer={wg-quick,/usr/bin/wg-quick},

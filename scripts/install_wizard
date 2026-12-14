@@ -1,0 +1,84 @@
+# Sourced by scripts/menu. Each step uses the same Make target as manual setup.
+wizard_step() {
+    local target=$1 on='' answer status attempt=1
+    if [[ $target != init ]]; then on=" on $WG_SERVER"; fi
+    while true; do
+        run_target "$target" "$on" "${3:-}"
+        status=$?
+        if [[ $status == 0 ]]; then return 0; fi
+        ui_line "$ui_warn" "  Setup stopped at make $target$on. Earlier changes remain in place."
+        if [[ $status == 130 ]]; then return 1; fi
+        printf '  %s\n' "$2"
+        read -r -p '  After fixing the problem, press r to retry this step or Enter to stop: ' answer || return 1
+        case $answer in
+            r|R)
+                attempt=$((attempt + 1))
+                ui_line "$ui_info" "  Retrying make $target$on (attempt $attempt)." >&2
+                ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
+install_wizard() {
+    local inventory=${WG_INVENTORY:-inventory.ini} destination started=$SECONDS elapsed
+    section 'GUIDED INSTALLATION'
+    printf '%s\n' \
+        '  Start with a prepared Debian VPS and your SSH key loaded in the agent.' \
+        '  Keep the provider console open. You will need the RSA host fingerprint.' \
+        '  This installs the firewall and WireGuard, configures DNS and hardens SSH.' \
+        '  Stopping leaves completed changes in place. The wizard never reboots the server.'
+
+    section '[1/9] Choose the server'
+    if [[ ! -s $inventory ]]; then
+        if [[ -n ${WG_SERVER:-} && $WG_SERVER != vpn ]]; then
+            ui_line "$ui_error" '  A new inventory uses the alias vpn. Check WG_INVENTORY or clear WG_SERVER.' >&2
+            return 1
+        fi
+        confirm_action "Create $inventory with the server alias vpn" || return 1
+        wizard_step init 'Check the inventory path and the server address, username and port.' || return 1
+    else
+        printf '  Using existing inventory %s.\n' "$inventory"
+    fi
+    select_server || return 1
+    destination="$WG_SERVER ($WG_MENU_ENDPOINT)"
+
+    section '[2/9] Verify the SSH host key'
+    printf '  In the provider console, run ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub\n'
+    printf '  Paste the fingerprint from that console when prompted.\n'
+    confirm_action "Verify and save the SSH host key for $destination" || return 1
+    wizard_step trust-host 'Check the endpoint and console fingerprint. Investigate any mismatch before retrying.' || return 1
+
+    section '[3/9] Test key-only SSH and administrator access'
+    wizard_step check-ssh 'Check the SSH agent, authorized key, provider firewall and passwordless sudo.' || return 1
+
+    section '[4/9] Configure the VPN firewall'
+    ui_line "$ui_warn" '  This replaces managed firewall rules and can interrupt connections.'
+    confirm_action "Apply firewall rules to $destination" "vpn-firewall-setup/$WG_SERVER" || return 1
+    wizard_step vpn-firewall-setup 'Check firewall errors and verify access from the provider console.' "vpn-firewall-setup/$WG_SERVER" || return 1
+
+    section '[5/9] Configure WireGuard and DNS'
+    confirm_action "Apply VPN settings to $destination" || return 1
+    printf '  Answer yes at the DNS prompt for filtering, or no to choose an external resolver.\n'
+    printf '  Enter keeps the current route. On a new server it uses external DNS at 1.1.1.1.\n'
+    wizard_step vpn-server-setup 'Review the failed task and DNS settings before applying VPN settings again.' || return 1
+
+    section '[6/9] Harden the server'
+    ui_line "$ui_warn" '  Hardening removes saved iptables rules and restricts SSH to the inventory user’s key. Keep the console open.'
+    confirm_action "Apply SSH and system hardening to $destination" "server-hardening/$WG_SERVER" || return 1
+    wizard_step server-hardening 'Check SSH in the provider console and see SSH recovery in docs/OPERATIONS.md.' "server-hardening/$WG_SERVER" || return 1
+
+    section '[7/9] Verify a fresh SSH connection after hardening'
+    wizard_step check-ssh 'Keep the console open and follow the SSH recovery steps in docs/OPERATIONS.md.' || return 1
+    section '[8/9] Check automatic security updates'
+    wizard_step check-auto-upgrades 'Check the unattended-upgrades service in the provider console.' || return 1
+    section '[9/9] Check VPN health'
+    wizard_step vpn-check 'Review the failed checks and their suggested fixes above.' || return 1
+
+    elapsed=$((SECONDS - started))
+    section "Installation steps completed for $destination." "$ui_ok"
+    printf '  Total time including prompts was %dm %02ds.\n' "$((elapsed / 60))" "$((elapsed % 60))" >&2
+    printf '  Review warnings and follow the console checks and reboot instructions in README step 5.\n'
+    printf '  After reboot, run make check-ssh and make vpn-check with WG_SERVER=%s.\n' "$WG_SERVER"
+    printf '  Then use make vpn-client-add to enroll a device and test the tunnel.\n'
+}

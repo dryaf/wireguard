@@ -321,7 +321,7 @@ def run_tests(binary, scenarios=None):
                                     env=dict(os.environ, ANSIBLE_ACTION_PLUGINS=str(plugins), ANSIBLE_FILTER_PLUGINS=str(ROOT / "filter_plugins")))
             output = result.stdout + result.stderr
             state = json.loads(state_path.read_text())
-            successes = {'guided', 'guided_noop', 'admin', 'full_noop', 'recovered', 'resumed', 'full', 'success', 'preserve_policy', 'update_ads', 'update_noop', 'status', 'status_failed', 'update_check_mode'}
+            successes = {'guided', 'guided_noop', 'admin', 'full_noop', 'recovered', 'resumed', 'full', 'success', 'preserve_policy', 'update_ads', 'update_noop', 'status', 'update_check_mode'}
             assert (result.returncode == 0) == (scenario in successes), output
             if guided:
                 assert hashed not in output, output
@@ -379,7 +379,7 @@ def run_tests(binary, scenarios=None):
                     expected = 'unverified or inactive' if scenario == 'status_failed' else 'TCP/UDP 853'
                     assert 'vpn_encrypted_dns_restrictions' in output and expected in output, output
                 if scenario == 'status_failed':
-                    assert '"healthy": false' in output and 'unavailable' in output, output
+                    assert '"healthy": false' in output and 'unavailable' in output and 'make dnsfilter-logs' in output, output
                 else:
                     assert '"healthy": true' in output and 'requests_total' in output, output
             elif scenario == 'status_missing':

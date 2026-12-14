@@ -162,7 +162,26 @@ receive no deployment credentials. Deployment containers receive the dedicated
 SSH-agent socket, which is a sensitive capability even though private key files
 are not mounted.
 
-## December release checks
+## Local release checks on 2026-12-14
+
+Of 269 controller tests, 268 passed locally and the Netlink test passed separately
+in the Debian network image. Dependency consistency and the native firewall,
+SSH and encrypted recovery checks passed.
+
+With a caller umask of `0022`, dnsfilter v1.0.0 rejected an online
+SQLite snapshot. The backup helper now creates a private `0600` file and only
+publishes it after the integrity check succeeds. The pinned binary restored the
+snapshot and passed all eight policy combinations over UDP and TCP. All 34
+Ansible DNS scenarios passed with simulated service management.
+
+The host blocked the WireGuard phase of `make integration-test` in rootless
+Podman. That phase passed separately in an offline QEMU guest with a real
+WireGuard interface. Checks covered rollback after a firewall error and a
+killed hook, missing-profile revocation, peer and interface repair, key
+preservation on reload, audit preview and revocation, and shutdown cleanup.
+The guest used a simulated Rosenpass listener. No live gateway was tested.
+
+## Earlier December release checks
 
 The controller ran 146 tests. One Netlink test requires Debian's pyroute2 and
 passed separately in the network test image. All 14 playbooks passed syntax
